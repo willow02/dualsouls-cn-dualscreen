@@ -1,0 +1,23 @@
+# build outputs and game-derived data — never commit
+*.apk
+*.aab
+*.obb
+*.xdelta
+*.keystore
+*.jks
+HKAppIcon.png
+hklogo.png
+hkscan-*.json
+manifest-*.json
+ExportedProject/
+Library/
+Temp/
+build/
+work*/
+*.log
+
+# local verification / bytecode caches
+**/bin/
+**/obj/
+**/__pycache__/
+*.pyc
