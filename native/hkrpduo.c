@@ -1,4 +1,4 @@
-// HK: Dual Souls — 汉化双屏增强版 v1.0.6 hotfix.
+// HK: Dual Souls — 汉化双屏增强版 v1.0.6-hotfix2.
 // Thin orchestrator: platform hooks, lifecycle and calls into focused modules.
 // Pinned to the official ARM64 1.0.3 binary.  No original game files are changed.
 #include <jni.h>
@@ -308,12 +308,12 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(base + RVA_POLL_TOUCH, HOOK_POLL_TOUCH, l);
   attach_hook(base + RVA_POLL_ITEM_TAP, HOOK_POLL_ITEM_TAP, l);
   gum_interceptor_end_transaction(g_interceptor);
-  rp_log(TAG, "agent hooks committed (v1.0.6 hotfix: persistent localization strings + TMP reflow + menu anchors)");
+  rp_log(TAG, "agent hooks committed (v1.0.6-hotfix2: dialogue allocator + lifecycle hardening)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-  rp_log(TAG, "libhkrpduo loaded (v1.0.6 hotfix)");
+  rp_log(TAG, "libhkrpduo loaded (v1.0.6-hotfix2)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);

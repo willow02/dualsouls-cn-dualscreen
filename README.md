@@ -34,13 +34,16 @@
 
 ---
 
-## 最新版本亮点（v1.0.6-hotfix）
+## 最新版本亮点（v1.0.6-hotfix2）
 
+- **NPC 对白闪退修复**：修复从 Mod 菜单读取第 2 个存档槽后，与科尼法交谈时在对白首帧崩溃的问题。重构版曾把 GLib 分配的 Renderer 名称字符串误交给 libc 释放；现已恢复与分配器配对的释放方式，并加入对白关闭、克隆失效及相机缺失时的状态清理与空指针防御。
 - **底层动态反射重构**：新增 `il2cpp_reflect` 统一反射层，运行时动态解析 56 个 `HKDualScreen` / `PlayerData` / `HKLayout` 字段偏移，取代散落的硬编码内存偏移。
 - **原生模块拆分与单元测试**：将原单体补丁拆分为 `il2cpp_reflect`、`zh_l10n`、`dialogue_fix`、`charm_item_fix`、`menu_touch`、`hud_tutorial_fix` 与跨平台纯逻辑 `portable/hk_logic`，新增 55 项主机逻辑单元测试并通过验证。
-- **热点修复（hotfix）**：
+- **稳定性修复（v1.0.6-hotfix 起保留）**：
   - 恢复 `zh_l10n` 持久化译文缓存并在赋值后强制重建 TMP 网格，修复 Mod 菜单运行或切后台后中文消失的问题；
   - 修复 `menu_touch` 对零边界 `Renderer` 行的漏检，恢复 Mod 菜单完整可见行触摸映射。
+
+`v1.0.6-hotfix2` 已通过真机复测：读取第 2 个存档槽后与 NPC 完成两轮逐字对白，包含翻页、选项、结束及再次对话；Mod 菜单、护符详情、右上已装备护符与物品栏说明回归通过。
 
 更多历史版本细节与完整技术说明见 [RP_DUO_CN.md](RP_DUO_CN.md)。
 

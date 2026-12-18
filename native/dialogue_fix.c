@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include "frida-gum.h"
 #include "rp_log.h"
 #include "il2cpp_reflect.h"
 #include "zh_l10n.h"
@@ -14,13 +15,33 @@ static int g_dlg_name_phase, g_dlg_name_stable, g_dlg_name_prev_valid, g_dlg_nam
 static float g_dlg_name_prev_screen[2], g_dlg_name_prev_scale;
 static int g_dlg_frame_active, g_dlg_text_phase, g_dlg_text_hold_calls, g_dlg_text_logs;
 static void *g_dlg_text_object;
+
+// All pointers below are raw IL2CPP objects owned by HKDualScreen.  The game
+// may recycle its dialogue clones when a conversation closes, so never carry
+// their addresses (or a half-finished reveal phase) into the next dialogue.
+static void dialogue_reset_name_gate(void) {
+  g_dlg_name_phase = 0;
+  g_dlg_name_seen_clone = NULL;
+  g_dlg_name_stable = 0;
+  g_dlg_name_prev_valid = 0;
+}
+
+static void dialogue_reset_frame_cache(void) {
+  g_dlg_frame_active = 0;
+  g_dlg_text_object = NULL;
+  g_dlg_text_phase = 0;
+  g_dlg_text_hold_calls = 0;
+}
+
+static int dialogue_is_open(const void *self) {
+  if (!self || HKD_DLG_OPEN <= 0) return 0;
+  return *(const unsigned char *)((const char *)self + HKD_DLG_OPEN) != 0;
+}
+
 static void stabilize_dialogue_frame(void *self) {
   if (!self) return;
-  if (!*(unsigned char *)((char *)self + HKD_DLG_OPEN)) {
-    g_dlg_frame_active = 0;
-    g_dlg_text_object = NULL;
-    g_dlg_text_phase = 0;
-    g_dlg_text_hold_calls = 0;
+  if (!HKD_DLG_OPEN || !dialogue_is_open(self)) {
+    dialogue_reset_frame_cache();
     return;
   }
   void *tmp = *(void **)((char *)self + HKD_DLG_TMP);
@@ -49,7 +70,12 @@ static void stabilize_dialogue_frame(void *self) {
       frame_x = b[0];
       have_frame = 1;
     }
-    free(name);
+    // diagnostic_object_name() returns a GLib-owned string from
+    // g_utf16_to_utf8().  It must be released with the matching GLib
+    // allocator: passing it to libc free() hits the wrong heap on Android and
+    // aborts on the first NPC dialogue frame.  zh_l10n/hud_tutorial already
+    // use g_free() for the same owned strings.
+    g_free(name);
   }
   if (!have_frame) return;
 
@@ -166,26 +192,36 @@ void dialogue_fix_on_center_leave(void *self) {
     // any visible intermediate frame is the jump the user sees.  Gate only
     // the renderers and reveal the unmodified finished layout once it settles.
 
-    if (!self) return;
+    // CenterDialogue is also called while a conversation is fading out.
+    // Once the open flag is clear, the clones may already be retired; do not
+    // inspect, hide, or reposition any of their renderers/TMP components.
+    if (!dialogue_is_open(self)) {
+      dialogue_reset_name_gate();
+      dialogue_reset_frame_cache();
+      return;
+    }
     stabilize_dialogue_frame(self);
+    if (!dialogue_is_open(self)) {
+      dialogue_reset_name_gate();
+      return;
+    }
     void *clone = *(void **)((char *)self + HKD_DLG_NAME_CLONE);
     int routed = *(unsigned char *)((char *)self + HKD_DLG_NAME_ROUTED);
     if (!routed || !clone) {
-      g_dlg_name_phase = 0;
-      g_dlg_name_seen_clone = NULL;
-      g_dlg_name_stable = 0;
-      g_dlg_name_prev_valid = 0;
+      dialogue_reset_name_gate();
       return;
     }
     if (g_dlg_name_seen_clone != clone) {
-      g_dlg_name_phase = 0;
+      dialogue_reset_name_gate();
       g_dlg_name_seen_clone = clone;
-      g_dlg_name_stable = 0;
-      g_dlg_name_prev_valid = 0;
     }
     if (g_dlg_name_phase == 2) return;
     g_dlg_name_phase = 1;
     void *cam = *(void **)((char *)self + HKD_PROMPT_CAMERA);
+    if (!cam) {
+      dialogue_reset_name_gate();
+      return;
+    }
     static void *g_clone_local;
     float cl[3] = {0}, cp[3] = {0}, camp[3] = {0}, s = 0.0f;
     float asp = 0.0f;

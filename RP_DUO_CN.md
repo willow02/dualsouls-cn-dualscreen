@@ -1,12 +1,19 @@
 # HK: Dual Souls — 汉化双屏增强版
 
-**发布版本：v1.0.6-hotfix（正式发布）**
+**发布版本：v1.0.6-hotfix2（正式发布）**
 
 **副标题：完整汉化 · 双屏下屏显示与画面自由调节**
 
 基于上游 `igawa6/dualsouls` v1.0.3 的 ARM64 APK 重打包，是非官方补丁，不是 Unity 编辑器重新导出的安装包。包名保持 `igawa6.dualsouls`，可直接覆盖更新。
 
-> **请使用本 hotfix 取代最初的 v1.0.6。** 初版的 Mod 菜单在运行一段时间或切后台返回后，曾出现只剩指针、数字和标点、整段中文不显示但仍可点击的回归。本版为正式发布的 v1.0.6-hotfix，已同步更新 GitHub 仓库并提供正式 Release。
+> **请使用本 hotfix2 取代 v1.0.6 和 v1.0.6-hotfix。** hotfix2 修复了在 Mod 菜单直接读取第 2 个存档槽后与 NPC（科尼法）交谈时立即闪退的问题，已正式发布到 [GitHub Releases](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.0.6-hotfix2)。
+
+## hotfix2：NPC 对话闪退
+
+- **现场与精确位置**：从 Mod 菜单读取第 2 个存档槽后，存档恢复到 `Fungus1_06` 的科尼法处。靠近并按“聆听”后进程立即消失；现场 tombstone 的 native 调用栈落在 `libhkrpduo.so` 的 `stabilize_dialogue_frame`。v1.0.6 拆分 `dialogue_fix.c` 时，把 v1.0.5 正确的 `g_free(name)` 抄成了 libc `free(name)`。`diagnostic_object_name()` 经 `g_utf16_to_utf8()` 返回 GLib 分配的字符串，不能交给 libc 堆释放；第一次对白排版读取 Renderer 名称时堆校验中止。
+- **修复**：`native/dialogue_fix.c` 使用匹配的 `g_free`。另外在 `dialogue_fix_on_center_leave` 中，调用前后都检查对白是否仍开启；关闭、姓名未路由或克隆缺失、相机或克隆变更时重置姓名门控和帧缓存，避免淡出回收后携带旧指针进入下一帧。
+- **真机复测**：最终签名包覆盖安装后，冷启动、打开 Mod、滚到存档格 2 并读取；再次走到同一个科尼法场景，触发第一轮对白。正文由空白/装饰逐渐逐字出现至完整居中，确认翻到第二页、进入地图购买询问；方向键选“否”后，继续推进拒绝语和告别页，正常退出。随后再次“聆听”发起第二轮对白，确认再次逐字显示、翻页、拒绝购买、告别并返回正常界面。跨多轮 PID 保持不变。
+- **回归**：Mod 菜单标题、分组、条目、数值、右侧详情与存档按钮正常中文并可点击；护符列表详情与右上已装备护符点击正常；物品栏旧骨钉标题、`PRESS`/按键图标和说明不重叠。主机纯 C 逻辑测试 55/55，既有存档恢复 Release 测试 20/20。未改 `hkgpu`、Java、DEX、游戏资产或真实存档；测试的读取均来自 Mod 快照。
 
 ## 本次热修复
 
@@ -35,14 +42,15 @@
 
 ## 发布文件
 
-- APK：`HK-Dual-Souls-CN-DualScreen-v1.0.6-hotfix.apk`，37,231,844 字节
-- APK SHA-256：`67cce1c3ba2e34fa9e695eda0450cd257695ee946adcc11f3b50521f06ad6ddd`
-- 包内 `lib/arm64-v8a/libhkrpduo.so`：3,009,488 字节，SHA-256 `b491eeca83da8e77728b2eba093b6dcf121ec3cc178d91ed6142358509182a90`
+- APK：`HK-Dual-Souls-CN-DualScreen-v1.0.6-hotfix2.apk`，37,231,844 字节
+- APK SHA-256：`dd7472fadb6556f96257ebff786fdeed0388e9f3164ba2fe96bd5fb38b3012fc`
+- 包内 `lib/arm64-v8a/libhkrpduo.so`：3,009,600 字节，SHA-256 `0af00f48525a9da5f7b90685c8241cc51b1b27aa5c80f5e290f7478fd7e46306`
 - `lib/arm64-v8a/libhkgpu.so`：17,152 字节，SHA-256 `feeabb0b88608100a85de7fec25211b605ef87e119c3eaf83ec216f001316257`（未改）
 - `classes.dex`：195,160 字节，SHA-256 `818e55ede6124e0a552c856049b83567cf2e906e07680149fe5260d5156e601b`（未改）
 - 签名证书 `CN=Dual Souls RP Duo Community Patch`，SHA-256 `268c18cff9451df38e84ff3b708a62df0c607b0fbb8e6c8006d081c6f781dacd`（与此前同签名，可覆盖）。
 - `zipalign -c -p 4` 通过；ZIP 自检通过，41 项；`apksigner` 验证 APK Signature Scheme v2/v3 为 true。真机 `base.apk` 的 SHA-256 与本地成品一致。
-- 发布标识为 **v1.0.6-hotfix**；Android 清单的 `versionName=1.0.3`、`versionCode=1` 沿用上游以保持覆盖安装。正式发布页：<https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.0.6-hotfix>。
+- 配套资产：`HK-Dual-Souls-CN-DualScreen-v1.0.6-hotfix2-source.zip`、`ReleaseNotes-v1.0.6-hotfix2-zh-CN.md`、`Validation-v1.0.6-hotfix2-zh-CN.md`、`preview-01` 至 `preview-05` 真机预览图、`SHA256SUMS.txt`；以正式 Release 页面与校验表为准。
+- 发布标识为 **v1.0.6-hotfix2**；Android 清单的 `versionName=1.0.3`、`versionCode=1` 沿用上游以保持覆盖安装。正式发布页：<https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.0.6-hotfix2>。
 
 ## 安装与数据
 
