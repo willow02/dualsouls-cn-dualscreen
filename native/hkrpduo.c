@@ -336,6 +336,20 @@ static int camera_orthographic_size(void *camera, float *out) {
   return 1;
 }
 
+static int camera_aspect(void *camera, float *out) {
+  static void *get_aspect;
+  if (!get_aspect) {
+    void *klass = find_class("UnityEngine", "Camera");
+    if (klass) get_aspect = A.class_get_method(klass, "get_aspect", 0);
+  }
+  if (!get_aspect || !camera) return 0;
+  void *exc = NULL;
+  void *boxed = A.runtime_invoke(get_aspect, camera, NULL, &exc);
+  if (exc || !boxed) return 0;
+  *out = *(float *)((char *)boxed + 16);
+  return 1;
+}
+
 // Read a Vector3-returning Transform property (localScale / lossyScale) for
 // the dialogue-name layout probe.  The value is boxed by IL2CPP; its three
 // floats start after the object header, just like the position helper above.
@@ -684,7 +698,8 @@ typedef enum { HOOK_LABEL = 1, HOOK_BUTTON = 2, HOOK_FONT = 3, HOOK_BOOT = 4,
  HOOK_START_GAME = 5, HOOK_TMP_TEXT = 6, HOOK_TWEAK_REFRESH = 7,
   HOOK_HUD_LAYOUT = 8, HOOK_APPLY_CAMERA = 9, HOOK_TAB_SLIDE = 10,
   HOOK_ANY_RENDERER = 11, HOOK_EFFECTIVE_ALPHA = 12,
-  HOOK_CENTER_DIALOGUE = 13, HOOK_POLL_TOUCH = 14 } HookId;
+  HOOK_CENTER_DIALOGUE = 13, HOOK_POLL_TOUCH = 14,
+  HOOK_POLL_ITEM_TAP = 15 } HookId;
 
 // HKDualScreen object offsets (official dump, TypeDefIndex 10287).
 #define HKD_ATTR_CAMERA       0x458
@@ -721,6 +736,12 @@ static void *g_poll_diag_self;
 static void *g_slide_diag_self;
 static void *g_dlg_diag_self;
 static void *g_seen_tmp_name, *g_seen_tmp_desc;
+// PollItemTap(this, float nx, float ny) receives its two scalar arguments in
+// the ARM64 vector registers.  Remember them on entry, after the original
+// method returns, so the equipped-icon row (which is built on frameRoot and is
+// not part of paneClone) can take part in its hit-testing.
+static void *g_item_tap_self;
+static float g_item_tap_nx, g_item_tap_ny;
 // The original name card is animated upwards while its box opens.  Our
 // bottom-screen clone copies those positions, and a transient empty TMP
 // measurement adds one tiny/sunken frame of its own.  Keep the clone hidden
@@ -982,6 +1003,13 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
     g_hud_diag_self = gum_invocation_context_get_nth_argument(ic, 0);
   if (id == HOOK_POLL_TOUCH)
     g_poll_diag_self = gum_invocation_context_get_nth_argument(ic, 0);
+  if (id == HOOK_POLL_ITEM_TAP) {
+    g_item_tap_self = gum_invocation_context_get_nth_argument(ic, 0);
+    // il2cpp's ARM64 thiscall ABI passes this in x0 and the two floats in
+    // s0/s1.  Gum exposes them as the low lanes of the vector register state.
+    g_item_tap_nx = ic->cpu_context ? ic->cpu_context->v[0].s : -1.0f;
+    g_item_tap_ny = ic->cpu_context ? ic->cpu_context->v[1].s : -1.0f;
+  }
   if (id == HOOK_TAB_SLIDE)
     g_slide_diag_self = gum_invocation_context_get_nth_argument(ic, 0);
   if (id == HOOK_CENTER_DIALOGUE)
@@ -1244,6 +1272,8 @@ static int tmp_tight_world_bounds(void *text, void *tr, float mn[3], float mx[3]
 // apply the same original correction to the charm-cost pips container.
 // This remains idempotent when upstream lays out the pane again.
 static void *g_cfix_tn, *g_cfix_dt, *g_cfix_pips;
+static int g_cfix_pip_charm, g_cfix_pip_count;
+static float g_cfix_pip_targets[8][3];
 static int g_cfix_valid;
 static float g_cfix_name_left, g_cfix_name_top, g_cfix_desc_left, g_cfix_desc_top;
 static float g_cfix_shift_x, g_cfix_shift_y;
@@ -1291,14 +1321,43 @@ static void repair_bottom_details(void *self) {
         if (pips) {
           float pp[3] = {0};
           if (transform_world_position(pips, pp)) {
+            const int charm_id = *(int *)((char *)self + 0x634);
             if (g_cfix_pips != pips) {
               g_cfix_pips = pips;
               memcpy(g_cfix_pip_base, pp, sizeof(pp));
+              g_cfix_pip_charm = -1;
             }
             float ptarget[3] = { g_cfix_pip_base[0] + g_cfix_shift_x,
                                  g_cfix_pip_base[1] + g_cfix_shift_y,
                                  g_cfix_pip_base[2] };
+            const int new_selection = g_cfix_pip_charm != charm_id || g_cfix_pip_count == 0;
+            if (new_selection) {
+              g_cfix_pip_count = transform_child_count(pips);
+              if (g_cfix_pip_count < 0) g_cfix_pip_count = 0;
+              if (g_cfix_pip_count > 8) g_cfix_pip_count = 8;
+              // Upstream laid these children out against the uncorrected name.
+              // The whole-container shift is the correction it missed; apply
+              // that to every child's own world position as well.
+              for (int i = 0; i < g_cfix_pip_count; ++i) {
+                memset(g_cfix_pip_targets[i], 0, sizeof(g_cfix_pip_targets[i]));
+                void *pt = transform_get_child(pips, i);
+                if (pt && transform_world_position(pt, g_cfix_pip_targets[i])) {
+                  g_cfix_pip_targets[i][0] += g_cfix_shift_x;
+                  g_cfix_pip_targets[i][1] += g_cfix_shift_y;
+                }
+              }
+              g_cfix_pip_charm = charm_id;
+            }
             transform_set_world_position(pips, ptarget);
+            // LayoutCharmsRedesign cached its inline positions before our glyph
+            // correction. Its second pass can therefore put the pips back at
+            // the old, off-screen name bounds. Re-assert each child's world
+            // position from the first, correctly-laid-out frame of this charm.
+            for (int i = 0; i < g_cfix_pip_count; ++i) {
+              void *pt = transform_get_child(pips, i);
+              if (pt && g_cfix_pip_targets[i][0] != 0.0f)
+                transform_set_world_position(pt, g_cfix_pip_targets[i]);
+            }
           }
         }
       }
@@ -1306,7 +1365,9 @@ static void repair_bottom_details(void *self) {
     return;
   }
   g_cfix_valid = 0;
-  g_cfix_tn = g_cfix_dt = g_cfix_pips = NULL;
+  g_cfix_tn = g_cfix_dt = NULL;
+  g_cfix_pip_charm = -1;
+  g_cfix_pip_count = 0;
 
   // The upstream inventory control prompt used zero-extent Renderer bounds
   // for the TMP name.  Keep its glyph and verb placement, but move the
@@ -1332,6 +1393,99 @@ static void repair_bottom_details(void *self) {
       }
     }
   }
+}
+
+// The equipped-charm row is deliberately drawn on frameRoot on every tab, so
+// PollItemTap does not see it when it scans paneClone for charm backboards.
+// The renderers are kept in ascending charm-number order by
+// UpdateEquipCharmRow.  Map the tapped row slot back to that number through
+// PlayerData.equippedCharms and reuse the normal charm-detail population path.
+static int equipped_charm_id_for_row(int row) {
+  static void *get_instance_fn;
+  if (row < 0 || row >= 40) return 0;
+  if (!get_instance_fn) {
+    void *pd_class = find_class("", "PlayerData");
+    if (pd_class) get_instance_fn = A.class_get_method(pd_class, "get_instance", 0);
+  }
+  if (!get_instance_fn) return 0;
+  void *exc = NULL;
+  void *pd = A.runtime_invoke(get_instance_fn, NULL, NULL, &exc);
+  if (exc || !pd) return 0;
+  void *list = *(void **)((char *)pd + 0x3D0); // List<int> equippedCharms
+  if (!list) return 0;
+  void *arr = *(void **)((char *)list + 0x10);
+  int count = *(int *)((char *)list + 0x18);
+  if (!arr || count <= 0 || count > 40) return 0;
+  int ids[40];
+  const int base = (int)A.array_header_size();
+  for (int i = 0; i < count; ++i) ids[i] = *(int *)((char *)arr + base + i * 4);
+  // The sprite row is populated with ascending ids, not equip order.
+  for (int i = 1; i < count; ++i) {
+    int v = ids[i], j = i - 1;
+    while (j >= 0 && ids[j] > v) { ids[j + 1] = ids[j]; --j; }
+    ids[j + 1] = v;
+  }
+  return row < count ? ids[row] : 0;
+}
+
+static void accept_equipped_icon_tap(void *self, float nx, float ny) {
+  if (!self || nx < 0.0f || nx > 1.0f || ny < 0.0f || ny > 1.0f) return;
+  if (*(int *)((char *)self + 0xA0) != 2) return; // only the Charms tab
+  int row_count = *(int *)((char *)self + 0x2E4);
+  void *list = *(void **)((char *)self + 0x2D8); // List<SpriteRenderer>
+  void *cam = *(void **)((char *)self + HKD_ATTR_CAMERA);
+  if (row_count <= 0 || row_count > 11 || !list || !cam) return;
+  void *arr = *(void **)((char *)list + 0x10);
+  int count = *(int *)((char *)list + 0x18);
+  if (!arr || count < row_count) return;
+  float cp[3] = {0}, s = 0.0f, asp = 0.0f;
+  if (!transform_world_position(component_transform(cam), cp) ||
+      !camera_orthographic_size(cam, &s) || s <= 0.01f ||
+      !camera_aspect(cam, &asp) || asp <= 0.01f) return;
+  float halfH = s, halfW = s * asp;
+  float wx = cp[0] + (nx - 0.5f) * 2.0f * halfW;
+  float wy = cp[1] + (0.5f - ny) * 2.0f * halfH;
+  const int base = (int)A.array_header_size();
+  int match = -1;
+  float best = 1e30f;
+  for (int i = 0; i < row_count; ++i) {
+    void *sr = *(void **)((char *)arr + base + i * 8);
+    float b[6] = {0};
+    if (!sr || !renderer_world_bounds(sr, b)) continue;
+    // A small world-space margin makes the small top-strip icons comfortable
+    // to tap without reaching the title or the tab band.
+    float pad = fmaxf(0.022f * s, 0.04f);
+    float dx = wx - b[0], dy = wy - b[1];
+    if (fabsf(dx) > b[3] + pad || fabsf(dy) > b[4] + pad) continue;
+    float dist = dx * dx + dy * dy;
+    if (dist < best) { best = dist; match = i; }
+  }
+  if (match < 0) return;
+  int charm_id = equipped_charm_id_for_row(match);
+  if (charm_id <= 0) return;
+  void *pane = *(void **)((char *)self + 0x78);
+  if (!pane) return;
+  // Use the real equipped-row SpriteRenderer's transform for the selection
+  // cursor.  The normal charm detail path will display that icon at top-right.
+  void *sr = *(void **)((char *)arr + base + match * 8);
+  void *tr = component_transform(sr);
+  if (!tr) return;
+  *(void **)((char *)self + 0x628) = tr;
+  *(int *)((char *)self + 0x630) = 1;
+  *(int *)((char *)self + 0x634) = charm_id;
+  *(void **)((char *)self + 0x638) = NULL;
+  static void *populate_fn;
+  if (!populate_fn) {
+    void *klass = find_class("", "HKDualScreen");
+    if (klass) populate_fn = A.class_get_method(klass, "PopulateCharmDetail", 1);
+  }
+  if (!populate_fn) return;
+  void *args[1] = { pane };
+  void *exc = NULL;
+  A.runtime_invoke(populate_fn, self, args, &exc);
+  if (exc) { rp_log(TAG, "equipped charm detail invoke raised"); return; }
+  repair_bottom_details(self);
+  rp_log(TAG, "equipped charm icon tapped: row=%d charm=%d nx=%.4f ny=%.4f", match, charm_id, nx, ny);
 }
 
 static void on_leave(GumInvocationContext *ic, gpointer user_data) {
@@ -1626,6 +1780,8 @@ static void on_leave(GumInvocationContext *ic, gpointer user_data) {
     // reset-to-pivot intermediate state is never presented on the aux screen.
     repair_bottom_details(g_poll_diag_self);
   }
+  if (id == HOOK_POLL_ITEM_TAP && g_item_tap_self)
+    accept_equipped_icon_tap(g_item_tap_self, g_item_tap_nx, g_item_tap_ny);
 }
 
 static int load_api(void) {
@@ -1672,6 +1828,7 @@ static const char *hook_debug_name(HookId id) {
     case HOOK_EFFECTIVE_ALPHA: return "HKDualScreen.EffectiveAlpha";
     case HOOK_CENTER_DIALOGUE: return "HKDualScreen.CenterDialogue";
     case HOOK_POLL_TOUCH: return "HKDualScreen.PollTouch";
+    case HOOK_POLL_ITEM_TAP: return "HKDualScreen.PollItemTap";
     default: return "unknown hook";
   }
 }
@@ -1726,13 +1883,14 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(g_interceptor, listener, base + 0x01B05CB4ULL, HOOK_EFFECTIVE_ALPHA);
   attach_hook(g_interceptor, listener, base + 0x01B039E8ULL, HOOK_CENTER_DIALOGUE);
   attach_hook(g_interceptor, listener, base + 0x01B1AEECULL, HOOK_POLL_TOUCH);
+  attach_hook(g_interceptor, listener, base + 0x01B1B7F8ULL, HOOK_POLL_ITEM_TAP);
   gum_interceptor_end_transaction(g_interceptor);
-  rp_log(TAG, "agent hooks committed (v1.0.4: stable text layout and dialogue fixes)");
+  rp_log(TAG, "agent hooks committed (v1.0.5: equipped charm detail tapping)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-  rp_log(TAG, "libhkrpduo loaded (v1.0.4)");
+  rp_log(TAG, "libhkrpduo loaded (v1.0.5)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);
