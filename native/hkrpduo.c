@@ -338,6 +338,21 @@ static int tmp_text_bounds(void *text, float out[6]) {
   return 1;
 }
 
+static int tmp_text_tight_bounds(void *text, float out[6]) {
+  static void *get_text_bounds_fn;
+  if (!text) return 0;
+  if (!get_text_bounds_fn) {
+    void *klass = find_class("TMProOld", "TMP_Text");
+    if (klass) get_text_bounds_fn = A.class_get_method(klass, "get_textBounds", 0);
+  }
+  if (!get_text_bounds_fn) return 0;
+  void *exc = NULL;
+  void *boxed = A.runtime_invoke(get_text_bounds_fn, text, NULL, &exc);
+  if (exc || !boxed) return 0;
+  memcpy(out, (char *)boxed + 16, sizeof(float) * 6);
+  return 1;
+}
+
 static void *new_managed_string(const char *utf8) {
   if (!A.string_new || !utf8) return NULL;
   return A.string_new(utf8);
@@ -681,12 +696,6 @@ static void *g_dlg_text_object;
 static int g_dlg_text_phase;       // 0 = new, 1 = holding first glyphs, 2 = shown
 static int g_dlg_text_hold_calls;
 static int g_dlg_text_logs;
-static int g_dlg_long_layout_stable;
-static float g_dlg_long_layout_last;
-static int g_dlg_long_vis_stable;
-static int g_dlg_long_vis_last;
-static int g_dlg_visible_last;
-static float g_dlg_seen_layout_w, g_dlg_seen_layout_cx;
 
 // NPC dialogue.  Upstream CenterDialogue centres its prompt camera on
 // the union of every renderer below the box, including TMP's generated text
@@ -695,13 +704,12 @@ static float g_dlg_seen_layout_w, g_dlg_seen_layout_cx;
 // right and settles with the ornaments to the right of the final text.
 //
 // The ornament axis is constant (Fleur Top / Fleur Bot are fixed art).  Keep
-// the camera on that axis and position the entire text rect so its eventual
-// full width is centred there.  TMP's own paragraph bounds are authoritative;
-// preferredWidth is only used to distinguish single-line inscriptions from
-// wrapped dialogue.  A wrapped page is revealed only after its layout and
-// typewriter counter settle, and its bounds are then followed while visible,
-// so neither a partial narrow line nor a transient wrap width can pull the
-// frame to one side.  The same gate resets when a later page reflows.
+// the camera on that axis.  At the first visible glyph, TMP's textBounds gives
+// the complete wrapped paragraph (stable throughout the typewriter reveal),
+// so the rect is centred once on that box and the game types in place.  A
+// single-line inscription uses its ordinary bounds plus the measured trailing
+// advance-space compensation.  This also works for the same TMP object when
+// the player leaves and starts another conversation.
 static void stabilize_dialogue_frame(void *self) {
   if (!self) return;
   if (!*(unsigned char *)((char *)self + HKD_DLG_OPEN)) {
@@ -709,13 +717,6 @@ static void stabilize_dialogue_frame(void *self) {
     g_dlg_text_object = NULL;
     g_dlg_text_phase = 0;
     g_dlg_text_hold_calls = 0;
-    g_dlg_long_layout_stable = 0;
-    g_dlg_long_layout_last = 0.0f;
-    g_dlg_long_vis_stable = 0;
-    g_dlg_long_vis_last = 0;
-    g_dlg_visible_last = 0;
-    g_dlg_seen_layout_w = 0.0f;
-    g_dlg_seen_layout_cx = 0.0f;
     return;
   }
   void *tmp = *(void **)((char *)self + HKD_DLG_TMP);
@@ -723,25 +724,17 @@ static void stabilize_dialogue_frame(void *self) {
   void *cam = *(void **)((char *)self + HKD_PROMPT_CAMERA);
   void *arr = *(void **)((char *)self + HKD_DLG_RENDERERS);
   if (!tmp || !rect || !cam || !arr) return;
-  int n = *(int *)((char *)arr + 0x18);
+  const int n = *(int *)((char *)arr + 0x18);
   if (n <= 0 || n > 256) return;
   if (g_dlg_text_object != tmp) {
     g_dlg_text_object = tmp;
     g_dlg_text_phase = 0;
     g_dlg_text_hold_calls = 0;
-    g_dlg_long_layout_stable = 0;
-    g_dlg_long_layout_last = 0.0f;
-    g_dlg_long_vis_stable = 0;
-    g_dlg_long_vis_last = 0;
-    g_dlg_visible_last = 0;
-    g_dlg_seen_layout_w = 0.0f;
-    g_dlg_seen_layout_cx = 0.0f;
   }
+
   void **items = (void **)((char *)arr + 0x20);
-  float frame_x = 0.0f, text_min_x = 0.0f, text_cx = 0.0f;
-  int have_frame = 0, have_text = 0;
-  void *text_renderer = NULL;
-  float best_width = 0.0f;
+  float frame_x = 0.0f;
+  int have_frame = 0;
   for (int i = 0; i < n; ++i) {
     void *rr = items[i];
     if (!rr) continue;
@@ -751,138 +744,85 @@ static void stabilize_dialogue_frame(void *self) {
     if (strcmp(name, "Fleur Top") == 0 && renderer_world_bounds(rr, b)) {
       frame_x = b[0];
       have_frame = 1;
-    } else if (strcmp(name, "New Game Object") == 0 && renderer_world_bounds(rr, b)) {
-      float width = b[3] * 2.0f;
-      if (width > best_width && b[1] > 4.0f && b[1] < 7.0f) {
-        best_width = width;
-        text_min_x = b[0] - b[3];
-        text_cx = b[0];
-        text_renderer = rr;
-        have_text = 1;
-      }
     }
     g_free(name);
   }
   if (!have_frame) return;
-  float pref = 0.0f;
-  int have_pref = tmp_preferred_width(tmp, &pref) && pref > 0.01f && pref < 200.0f;
+
   float old_cam[3] = {0}, cam_pos[3] = {0};
   void *cam_t = component_transform(cam);
   if (!cam_t || !transform_world_position(cam_t, old_cam)) return;
   memcpy(cam_pos, old_cam, sizeof(cam_pos));
-  float cam_delta = frame_x - old_cam[0];
-  int moved_cam = 0, moved_name = 0;
-  int aligned = 0;
-  float layout_width = 0.0f;
-  float layout_cx = 0.0f;
+  const float cam_delta = frame_x - old_cam[0];
+  int moved_cam = 0, moved_name = 0, aligned = 0;
+  float pref = 0.0f;
+  const int have_pref = tmp_preferred_width(tmp, &pref) && pref > 0.01f && pref < 200.0f;
+
+  // The game's typewriter advances maxVisibleCharacters, which changes TMP's
+  // ordinary bounds every time another glyph appears.  Positioning from those
+  // bounds therefore has to chase a moving target.  TMP_Text.textBounds, by
+  // contrast, describes the complete typeset paragraph immediately when its
+  // first glyph becomes visible, and stays constant as the text is revealed.
+  // Center that box once: the original game can then type in place.
+  float layout_width = 0.0f, layout_cx = 0.0f;
+  float tight_width = 0.0f, tight_cx = 0.0f;
+  int wrapped = 0;
   if (have_pref) {
-    // Let TMP tell us the complete layout width from the first frame instead
-    // of deriving it from preferredWidth, whose scale depends on the font.
-    float tb[6] = {0};
+    float tb[6] = {0}, tight[6] = {0};
     if (tmp_text_bounds(tmp, tb)) {
       layout_width = tb[3] * 2.0f;
       layout_cx = tb[0];
     }
-  }
-  // preferredWidth is a stable way to tell a short one-line inscription from
-  // a wrapped speech, but it is NOT a world-space width for every dialogue
-  // font (Elderbug's long page reports 14.44 while its TMP layout is 12.61
-  // world units wide).  Use TMP's actual paragraph bounds for positioning.
-  const int long_speech = have_pref && pref > 8.0f;
-  const int visible_chars = *(int *)((char *)tmp + 0x294);
-  // The game advances dialogue pages in the same TMP object.  A new page can
-  // reset its typewriter counter and/or reflow its bounds; treat either as a
-  // fresh reveal so a wrapped later paragraph is also measured and positioned
-  // before it becomes visible.
-  const int page_reflow = have_pref && layout_width > 0.5f &&
-      (fabsf(layout_width - g_dlg_seen_layout_w) > 0.001f ||
-       fabsf(layout_cx - g_dlg_seen_layout_cx) > 0.001f);
-  if (g_dlg_text_phase == 2 &&
-      (page_reflow ||
-       (g_dlg_visible_last > 0 && visible_chars < g_dlg_visible_last))) {
-    g_dlg_text_phase = 0;
-    g_dlg_text_hold_calls = 0;
-    g_dlg_long_layout_stable = 0;
-    g_dlg_long_layout_last = 0.0f;
-    g_dlg_long_vis_stable = 0;
-    g_dlg_long_vis_last = 0;
-  }
-  g_dlg_seen_layout_w = layout_width;
-  g_dlg_seen_layout_cx = layout_cx;
-  g_dlg_visible_last = visible_chars;
-  if (have_pref && layout_width > 0.5f) {
-    int may_place = 1;
-    if (long_speech) {
-      if (g_dlg_text_phase != 2) {
-        // A wrapped speech is laid out over several TMP updates.  Keep its
-        // first glyphs hidden until the paragraph width has stopped changing
-        // so it is revealed once, in its final centred position.
-        if (g_dlg_long_layout_last > 0.0f &&
-            fabsf(layout_width - g_dlg_long_layout_last) < 0.001f) {
-          ++g_dlg_long_layout_stable;
-        } else {
-          g_dlg_long_layout_stable = 0;
-        }
-        g_dlg_long_layout_last = layout_width;
-        if (visible_chars > 0 && visible_chars == g_dlg_long_vis_last) {
-          ++g_dlg_long_vis_stable;
-        } else {
-          g_dlg_long_vis_stable = 0;
-        }
-        g_dlg_long_vis_last = visible_chars;
-        // The first narrow layout can stay unchanged for several frames
-        // before enough typed characters make TMP wrap the speech.  Wait until
-        // TMP has revealed every character (its typewriter counter stops
-        // advancing) as well as settling its bounds, so an intermediate
-        // single-line width is never mistaken for the final paragraph.
-        may_place = g_dlg_long_vis_stable >= 4 &&
-                    g_dlg_long_layout_stable >= 2;
-      }
+    if (tmp_text_tight_bounds(tmp, tight) &&
+        tight[3] * 2.0f > 0.5f && tight[3] * 2.0f < 100.0f) {
+      tight_cx = tight[0];
+      tight_width = tight[3] * 2.0f;
     }
-    if (!aligned && may_place) {
-      float rp[3] = {0};
-      if (transform_world_position(rect, rp)) {
-        // rp.x includes any previous correction, so this is a feedback
-        // correction reaching zero once the paragraph is centred.  A short
-        // single-line inscription has a measured trailing layout gap; wrapped
-        // paragraphs are symmetric here and need no bias.
-        float bias = long_speech ? 0.0f : layout_width * 0.1244f;
-        float final_cx = rp[0] + layout_cx;
-        float shift = frame_x + bias - final_cx;
-        if (fabsf(shift) <= 0.0001f) {
-          aligned = 1;
-        } else if (fabsf(shift) < 30.0f) {
-          rp[0] += shift;
-          aligned = transform_set_world_position(rect, rp);
-          if (aligned) text_cx += shift;
-        }
+    void *tinfo = *(void **)((char *)tmp + 0x2D0);
+    int line_count = tinfo ? *(int *)((char *)tinfo + 0x2C) : 0;
+    wrapped = line_count > 1 && tight_width > 0.5f;
+  }
+
+  if (have_pref && layout_width > 0.5f && tight_width > 0.5f) {
+    float rp[3] = {0};
+    if (transform_world_position(rect, rp)) {
+      // Wrapped dialogue has a symmetric textBounds box.  A single-line ink
+      // inscription has trailing advance space; retain the measured bias of
+      // that one-line layout so its visible strokes, not just its box, center.
+      float bias = wrapped ? 0.0f : layout_width * 0.1244f;
+      float measured_cx = wrapped ? tight_cx : layout_cx;
+      float final_cx = rp[0] + measured_cx;
+      float shift = frame_x + bias - final_cx;
+      if (fabsf(shift) <= 0.0001f) {
+        aligned = 1;
+      } else if (fabsf(shift) < 30.0f) {
+        rp[0] += shift;
+        aligned = transform_set_world_position(rect, rp);
       }
     }
   }
-  // For the first few frames TMP exposes preferredWidth=0 while already
-  // drawing glyphs at the uncentred origin.  Hold only those glyphs by TMP
-  // alpha until the width is known (normally ~0.5 s on this device), then
-  // move the rect and restore alpha in the same callback.  Renderers stay
-  // enabled throughout so bounds and the separately gated name are untouched.
+
+  // preferredWidth/textBounds are both unavailable for the first few engine
+  // callbacks.  Hold only those initial zero-glyph states with TMP alpha (the
+  // game's own control), then restore it on the first glyph's callback.  No
+  // finished paragraph is ever held back from the typewriter.
   if (g_dlg_text_phase != 2) {
     g_dlg_text_phase = 1;
     if (aligned) {
       tmp_text_set_alpha(tmp, 1.0f);
       g_dlg_text_phase = 2;
       if (g_dlg_text_logs < 4) {
-        rp_log(TAG, "dialogue text: centered first reveal pref=%.3f axis=%.4f textX=%.4f waited=%d",
-               pref, frame_x, text_cx, g_dlg_text_hold_calls);
+        rp_log(TAG, "dialogue text: typewriter centered pref=%.3f wrapped=%d axis=%.4f waited=%d",
+               pref, wrapped, frame_x, g_dlg_text_hold_calls);
         ++g_dlg_text_logs;
       }
     } else {
       ++g_dlg_text_hold_calls;
-      // Safety fallback for an unexpected TMP variant: never leave the body
-      // permanently invisible if preferredWidth is unavailable.
-      if (g_dlg_text_hold_calls > (long_speech ? 900 : 90)) {
+      if (g_dlg_text_hold_calls > 90) {
         tmp_text_set_alpha(tmp, 1.0f);
         g_dlg_text_phase = 2;
         if (g_dlg_text_logs < 4) {
-          rp_log(TAG, "dialogue text: width unavailable; restored after %d calls", g_dlg_text_hold_calls);
+          rp_log(TAG, "dialogue text: metrics unavailable; restored after %d calls", g_dlg_text_hold_calls);
           ++g_dlg_text_logs;
         }
       } else {
@@ -890,9 +830,9 @@ static void stabilize_dialogue_frame(void *self) {
       }
     }
   }
-  // When we pull the camera back to the ornament axis during the opening
-  // refresh, carry the already-positioned speaker-name clone by the same
-  // world delta so its on-screen position does not change.
+
+  // Keep the prompt camera on the fixed ornament axis and carry the speaker
+  // name clone by the same world delta so its screen position stays put.
   if (fabsf(cam_delta) > 0.00005f) {
     cam_pos[0] = frame_x;
     moved_cam = transform_set_world_position(cam_t, cam_pos);
@@ -1602,12 +1542,12 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(g_interceptor, listener, base + 0x01B05CB4ULL, HOOK_EFFECTIVE_ALPHA);
   attach_hook(g_interceptor, listener, base + 0x01B039E8ULL, HOOK_CENTER_DIALOGUE);
   gum_interceptor_end_transaction(g_interceptor);
-    rp_log(TAG, "agent hooks committed (v1.0.1: stable centered dialogue)");
+  rp_log(TAG, "agent hooks committed (v1.0.2: typewriter centered dialogue)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-    rp_log(TAG, "libhkrpduo loaded (v1.0.1)");
+  rp_log(TAG, "libhkrpduo loaded (v1.0.2)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);
