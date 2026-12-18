@@ -681,8 +681,14 @@ static void *g_dlg_text_object;
 static int g_dlg_text_phase;       // 0 = new, 1 = holding first glyphs, 2 = shown
 static int g_dlg_text_hold_calls;
 static int g_dlg_text_logs;
+static int g_dlg_long_layout_stable;
+static float g_dlg_long_layout_last;
+static int g_dlg_long_vis_stable;
+static int g_dlg_long_vis_last;
+static int g_dlg_visible_last;
+static float g_dlg_seen_layout_w, g_dlg_seen_layout_cx;
 
-// NPC dialogue (v1.0.0).  Upstream CenterDialogue centres its prompt camera on
+// NPC dialogue.  Upstream CenterDialogue centres its prompt camera on
 // the union of every renderer below the box, including TMP's generated text
 // renderer ("New Game Object").  While a line is revealed that renderer's
 // left edge is fixed and its bounds grow to the right, so the camera glides
@@ -690,11 +696,12 @@ static int g_dlg_text_logs;
 //
 // The ornament axis is constant (Fleur Top / Fleur Bot are fixed art).  Keep
 // the camera on that axis and position the entire text rect so its eventual
-// full width is centred there.  The full width comes from TMP's
-// preferredWidth, which corresponds to final render-bounds width by a fixed,
-// measured factor for HK's standard 7.2-point dialogue font.  Using the full
-// width, rather than the typewriter's partial visible bounds, prevents both
-// the outward tug and the return.
+// full width is centred there.  TMP's own paragraph bounds are authoritative;
+// preferredWidth is only used to distinguish single-line inscriptions from
+// wrapped dialogue.  A wrapped page is revealed only after its layout and
+// typewriter counter settle, and its bounds are then followed while visible,
+// so neither a partial narrow line nor a transient wrap width can pull the
+// frame to one side.  The same gate resets when a later page reflows.
 static void stabilize_dialogue_frame(void *self) {
   if (!self) return;
   if (!*(unsigned char *)((char *)self + HKD_DLG_OPEN)) {
@@ -702,6 +709,13 @@ static void stabilize_dialogue_frame(void *self) {
     g_dlg_text_object = NULL;
     g_dlg_text_phase = 0;
     g_dlg_text_hold_calls = 0;
+    g_dlg_long_layout_stable = 0;
+    g_dlg_long_layout_last = 0.0f;
+    g_dlg_long_vis_stable = 0;
+    g_dlg_long_vis_last = 0;
+    g_dlg_visible_last = 0;
+    g_dlg_seen_layout_w = 0.0f;
+    g_dlg_seen_layout_cx = 0.0f;
     return;
   }
   void *tmp = *(void **)((char *)self + HKD_DLG_TMP);
@@ -715,6 +729,13 @@ static void stabilize_dialogue_frame(void *self) {
     g_dlg_text_object = tmp;
     g_dlg_text_phase = 0;
     g_dlg_text_hold_calls = 0;
+    g_dlg_long_layout_stable = 0;
+    g_dlg_long_layout_last = 0.0f;
+    g_dlg_long_vis_stable = 0;
+    g_dlg_long_vis_last = 0;
+    g_dlg_visible_last = 0;
+    g_dlg_seen_layout_w = 0.0f;
+    g_dlg_seen_layout_cx = 0.0f;
   }
   void **items = (void **)((char *)arr + 0x20);
   float frame_x = 0.0f, text_min_x = 0.0f, text_cx = 0.0f;
@@ -763,46 +784,78 @@ static void stabilize_dialogue_frame(void *self) {
       layout_cx = tb[0];
     }
   }
-  // Keep the validated proportional path for long wrapped speeches (layout
-  // width about 13 world units): its preferredWidth estimate was calibrated
-  // on those, and restoring this branch avoids changing their 1.0.0 layout.
-  if (have_pref && have_text && text_renderer && layout_width > 8.0f) {
-    const float world_per_pref = 0.374113f;
-    float legacy_width = pref * world_per_pref;
-    if (legacy_width > 0.5f && legacy_width < 30.0f) {
-      float legacy_cx = text_min_x + legacy_width * 0.5f;
-      float legacy_shift = frame_x - legacy_cx;
-      if (fabsf(legacy_shift) <= 0.0001f) aligned = 1;
-      else if (fabsf(legacy_shift) < 3.0f) {
-        float rp_legacy[3] = {0};
-        if (transform_world_position(rect, rp_legacy)) {
-          rp_legacy[0] += legacy_shift;
-          aligned = transform_set_world_position(rect, rp_legacy);
-          if (aligned) text_cx += legacy_shift;
+  // preferredWidth is a stable way to tell a short one-line inscription from
+  // a wrapped speech, but it is NOT a world-space width for every dialogue
+  // font (Elderbug's long page reports 14.44 while its TMP layout is 12.61
+  // world units wide).  Use TMP's actual paragraph bounds for positioning.
+  const int long_speech = have_pref && pref > 8.0f;
+  const int visible_chars = *(int *)((char *)tmp + 0x294);
+  // The game advances dialogue pages in the same TMP object.  A new page can
+  // reset its typewriter counter and/or reflow its bounds; treat either as a
+  // fresh reveal so a wrapped later paragraph is also measured and positioned
+  // before it becomes visible.
+  const int page_reflow = have_pref && layout_width > 0.5f &&
+      (fabsf(layout_width - g_dlg_seen_layout_w) > 0.001f ||
+       fabsf(layout_cx - g_dlg_seen_layout_cx) > 0.001f);
+  if (g_dlg_text_phase == 2 &&
+      (page_reflow ||
+       (g_dlg_visible_last > 0 && visible_chars < g_dlg_visible_last))) {
+    g_dlg_text_phase = 0;
+    g_dlg_text_hold_calls = 0;
+    g_dlg_long_layout_stable = 0;
+    g_dlg_long_layout_last = 0.0f;
+    g_dlg_long_vis_stable = 0;
+    g_dlg_long_vis_last = 0;
+  }
+  g_dlg_seen_layout_w = layout_width;
+  g_dlg_seen_layout_cx = layout_cx;
+  g_dlg_visible_last = visible_chars;
+  if (have_pref && layout_width > 0.5f) {
+    int may_place = 1;
+    if (long_speech) {
+      if (g_dlg_text_phase != 2) {
+        // A wrapped speech is laid out over several TMP updates.  Keep its
+        // first glyphs hidden until the paragraph width has stopped changing
+        // so it is revealed once, in its final centred position.
+        if (g_dlg_long_layout_last > 0.0f &&
+            fabsf(layout_width - g_dlg_long_layout_last) < 0.001f) {
+          ++g_dlg_long_layout_stable;
+        } else {
+          g_dlg_long_layout_stable = 0;
         }
+        g_dlg_long_layout_last = layout_width;
+        if (visible_chars > 0 && visible_chars == g_dlg_long_vis_last) {
+          ++g_dlg_long_vis_stable;
+        } else {
+          g_dlg_long_vis_stable = 0;
+        }
+        g_dlg_long_vis_last = visible_chars;
+        // The first narrow layout can stay unchanged for several frames
+        // before enough typed characters make TMP wrap the speech.  Wait until
+        // TMP has revealed every character (its typewriter counter stops
+        // advancing) as well as settling its bounds, so an intermediate
+        // single-line width is never mistaken for the final paragraph.
+        may_place = g_dlg_long_vis_stable >= 4 &&
+                    g_dlg_long_layout_stable >= 2;
       }
     }
-  }
-  // Short single-line Chinese lore inscriptions (layout width 6.75 here) have
-  // a much narrower visible glyph run than TMP's paragraph bounds.  Centring
-  // those bounds puts the visible ink left of the ornament axis by 68.5 px on
-  // the 1280x960 output.  This measured trailing gap, proportional to the
-  // layout width, puts the first visible glyph at x=437 and the completed
-  // line at x=437..843 (centre 640), while the preview remains on screen.
-  const float layout_ink_bias = layout_width * 0.1244f;
-  if (!aligned && have_pref && layout_width > 0.5f && layout_width < 8.0f) {
-    float rp[3] = {0};
-    if (transform_world_position(rect, rp)) {
-      // rp.x includes any previous correction, so this is a feedback
-      // correction reaching zero once the ink is centred.
-      float final_cx = rp[0] + layout_cx;
-      float shift = frame_x + layout_ink_bias - final_cx;
-      if (fabsf(shift) <= 0.0001f) {
-        aligned = 1;
-      } else if (fabsf(shift) < 30.0f) {
-        rp[0] += shift;
-        aligned = transform_set_world_position(rect, rp);
-        if (aligned) text_cx += shift;
+    if (!aligned && may_place) {
+      float rp[3] = {0};
+      if (transform_world_position(rect, rp)) {
+        // rp.x includes any previous correction, so this is a feedback
+        // correction reaching zero once the paragraph is centred.  A short
+        // single-line inscription has a measured trailing layout gap; wrapped
+        // paragraphs are symmetric here and need no bias.
+        float bias = long_speech ? 0.0f : layout_width * 0.1244f;
+        float final_cx = rp[0] + layout_cx;
+        float shift = frame_x + bias - final_cx;
+        if (fabsf(shift) <= 0.0001f) {
+          aligned = 1;
+        } else if (fabsf(shift) < 30.0f) {
+          rp[0] += shift;
+          aligned = transform_set_world_position(rect, rp);
+          if (aligned) text_cx += shift;
+        }
       }
     }
   }
@@ -825,7 +878,7 @@ static void stabilize_dialogue_frame(void *self) {
       ++g_dlg_text_hold_calls;
       // Safety fallback for an unexpected TMP variant: never leave the body
       // permanently invisible if preferredWidth is unavailable.
-      if (g_dlg_text_hold_calls > 90) {
+      if (g_dlg_text_hold_calls > (long_speech ? 900 : 90)) {
         tmp_text_set_alpha(tmp, 1.0f);
         g_dlg_text_phase = 2;
         if (g_dlg_text_logs < 4) {
@@ -1549,12 +1602,12 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(g_interceptor, listener, base + 0x01B05CB4ULL, HOOK_EFFECTIVE_ALPHA);
   attach_hook(g_interceptor, listener, base + 0x01B039E8ULL, HOOK_CENTER_DIALOGUE);
   gum_interceptor_end_transaction(g_interceptor);
-    rp_log(TAG, "agent hooks committed (v1.0.0: stable centered dialogue)");
+    rp_log(TAG, "agent hooks committed (v1.0.1: stable centered dialogue)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-    rp_log(TAG, "libhkrpduo loaded (v1.0.0)");
+    rp_log(TAG, "libhkrpduo loaded (v1.0.1)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);
