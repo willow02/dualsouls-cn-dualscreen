@@ -1,15 +1,20 @@
-r7: HKAux.getTouchX/Y bottom-tab bridge
+Final HKAux bytecode mirror: bottom-tab bridge + expanded Mod-menu touch
 
-HKAux.smali in this directory is the exact patched smali file that was assembled
-into the r7 APK at decoded/smali/com/radit/hkaux/HKAux.smali. It is the official
-v1.0.3 HKAux bytecode with the earlier RP Duo touch-bridge changes plus the r7
-change: getTouchX() calls nativeRemapTabTouchX(touchX, touchY), getTouchY()
-calls nativeRemapTabTouchY(touchX, touchY), and both two-argument native
-methods are declared.
+HKAux.smali in this directory is the final patched smali file assembled into the
+v1.0.3 APK at decoded/smali/com/radit/hkaux/HKAux.smali. It is the official
+v1.0.3 HKAux bytecode with the RP Duo touch-bridge changes:
+
+* getTouchX() calls nativeRemapTabTouchX(touchX, touchY), and getTouchY() calls
+  nativeRemapTabTouchY(touchX, touchY); both two-argument native methods are
+  declared.
+* getCleanTapX() calls nativeRemapMenuTapX(cleanTapX, cleanTapY), and
+  getCleanTapY() calls nativeRemapMenuTapY(cleanTapX, cleanTapY); both
+  two-argument native methods are declared.
 
 The matching JNI implementations are in native/hkgpu.c. Only the values read by
-HKDualScreen.PollTouch use these new variants. getT0X/Y, getT1X/Y and
-getCleanTapX/Y still call the original single-argument viewport remappers.
+HKDualScreen.PollTouch and the Mod-menu clean tap use these variants.
+getT0X/Y and getT1X/Y still call the original single-argument viewport
+remappers, so drag scrolling keeps its original path.
 
 The Android settings overlay is rebuilt from
 native/java/com/radit/hkaux/RpDuoDisplaySettings.java (javac target 8,

@@ -356,6 +356,55 @@ JNIEXPORT jfloat JNICALL Java_com_radit_hkaux_HKAux_nativeRemapTabTouchY(JNIEnv*
   return ny;
 }
 
+// Mod-menu touch targets, in bottom-screen viewport-normalised coordinates.
+// hkrpduo refreshes this small table from the actual TMP renderer bounds after
+// PositionHudStrip.  HKAux.getCleanTapX/Y consult it only for single taps;
+// drag coordinates and the three bottom-tab hit columns are left untouched.
+// The table is deliberately tiny and lock-free: a frame is either the old or
+// the new complete table in practice, never a persistent inconsistent state.
+typedef struct { float cx, cy, hw, hh, tx, ty; } HkMenuTouchHit;
+static HkMenuTouchHit g_menu_hits[64];
+static volatile int g_menu_hit_count;
+
+__attribute__((visibility("default"))) void hkMenuTouchReset(void) {
+  g_menu_hit_count = 0;
+}
+__attribute__((visibility("default"))) void hkMenuTouchAdd(float cx, float cy, float hw, float hh, float tx, float ty) {
+  int n = g_menu_hit_count;
+  if (n < 0 || n >= 64) return;
+  HkMenuTouchHit *h = &g_menu_hits[n];
+  h->cx = cx; h->cy = cy; h->hw = hw; h->hh = hh; h->tx = tx; h->ty = ty;
+  g_menu_hit_count = n + 1;
+}
+static int remap_menu_tap(float nx, float ny, float *tx, float *ty) {
+  int n = g_menu_hit_count;
+  if (n < 0) n = 0;
+  if (n > 64) n = 64;
+  for (int i = 0; i < n; ++i) {
+    const HkMenuTouchHit *h = &g_menu_hits[i];
+    if (nx >= h->cx - h->hw && nx <= h->cx + h->hw &&
+        ny >= h->cy - h->hh && ny <= h->cy + h->hh) {
+      *tx = h->tx; *ty = h->ty;
+      return 1;
+    }
+  }
+  return 0;
+}
+JNIEXPORT jfloat JNICALL Java_com_radit_hkaux_HKAux_nativeRemapMenuTapX(JNIEnv* env, jclass c, jfloat x, jfloat y){
+  (void)env; (void)c;
+  float nx = remap01(x, g_surfW, g_viewX, g_viewW);
+  float ny = remap01(y, g_surfH, g_surfH - g_viewH - g_viewY, g_viewH);
+  float tx, ty;
+  return remap_menu_tap(nx, ny, &tx, &ty) ? tx : nx;
+}
+JNIEXPORT jfloat JNICALL Java_com_radit_hkaux_HKAux_nativeRemapMenuTapY(JNIEnv* env, jclass c, jfloat x, jfloat y){
+  (void)env; (void)c;
+  float nx = remap01(x, g_surfW, g_viewX, g_viewW);
+  float ny = remap01(y, g_surfH, g_surfH - g_viewH - g_viewY, g_viewH);
+  float tx, ty;
+  return remap_menu_tap(nx, ny, &tx, &ty) ? ty : ny;
+}
+
 __attribute__((constructor)) static void hkgpu_rpduo_init(void) {
-  rp_log(GTAG, "libhkgpu loaded (RP Duo adaptive display r7)");
+  rp_log(GTAG, "libhkgpu loaded (RP Duo adaptive display r21: Mod touch targets)");
 }

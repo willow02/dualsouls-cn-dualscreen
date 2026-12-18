@@ -115,12 +115,14 @@
 .end method
 
 .method public static getCleanTapX()F
-    .locals 1
+    .locals 2
 
     .line 54
     sget v0, Lcom/radit/hkaux/HKAux;->cleanTapX:F
 
-    invoke-static {v0}, Lcom/radit/hkaux/HKAux;->nativeRemapTouchX(F)F
+    sget v1, Lcom/radit/hkaux/HKAux;->cleanTapY:F
+
+    invoke-static {v0, v1}, Lcom/radit/hkaux/HKAux;->nativeRemapMenuTapX(FF)F
 
     move-result v0
 
@@ -128,12 +130,14 @@
 .end method
 
 .method public static getCleanTapY()F
-    .locals 1
+    .locals 2
 
     .line 55
     sget v0, Lcom/radit/hkaux/HKAux;->cleanTapY:F
 
-    invoke-static {v0}, Lcom/radit/hkaux/HKAux;->nativeRemapTouchY(F)F
+    sget v1, Lcom/radit/hkaux/HKAux;->cleanTapX:F
+
+    invoke-static {v1, v0}, Lcom/radit/hkaux/HKAux;->nativeRemapMenuTapY(FF)F
 
     move-result v0
 
@@ -424,6 +428,12 @@
 .end method
 
 .method public static native nativeRemapTabTouchY(FF)F
+.end method
+
+.method public static native nativeRemapMenuTapX(FF)F
+.end method
+
+.method public static native nativeRemapMenuTapY(FF)F
 .end method
 
 .method static native nativeSetSurface(Landroid/view/Surface;)V

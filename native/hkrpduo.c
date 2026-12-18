@@ -263,6 +263,20 @@ static int renderer_world_bounds(void *renderer, float out[6]) {
   return 1;
 }
 
+static int tmp_text_set_alpha(void *text, float alpha) {
+  static void *set_alpha;
+  if (!set_alpha) {
+    void *klass = find_class("TMProOld", "TMP_Text");
+    if (klass) set_alpha = A.class_get_method(klass, "set_alpha", 1);
+  }
+  if (!set_alpha || !text) return 0;
+  float value = alpha;
+  void *args[1] = { &value };
+  void *exc = NULL;
+  A.runtime_invoke(set_alpha, text, args, &exc);
+  return exc == NULL;
+}
+
 static int camera_orthographic_size(void *camera, float *out) {
   static void *get_size;
   if (!get_size) {
@@ -272,6 +286,38 @@ static int camera_orthographic_size(void *camera, float *out) {
   if (!get_size || !camera) return 0;
   void *exc = NULL;
   void *boxed = A.runtime_invoke(get_size, camera, NULL, &exc);
+  if (exc || !boxed) return 0;
+  *out = *(float *)((char *)boxed + 16);
+  return 1;
+}
+
+// Read a Vector3-returning Transform property (localScale / lossyScale) for
+// the dialogue-name layout probe.  The value is boxed by IL2CPP; its three
+// floats start after the object header, just like the position helper above.
+static int transform_vec3_get(void *tr, const char *method_name, void **cache, float out[3]) {
+  if (!tr) return 0;
+  if (!*cache) {
+    void *klass = find_class("UnityEngine", "Transform");
+    if (klass) *cache = A.class_get_method(klass, method_name, 0);
+  }
+  if (!*cache) return 0;
+  void *exc = NULL;
+  void *boxed = A.runtime_invoke(*cache, tr, NULL, &exc);
+  if (exc || !boxed) return 0;
+  memcpy(out, (char *)boxed + 16, sizeof(float) * 3);
+  return 1;
+}
+
+static int tmp_preferred_width(void *text, float *out) {
+  static void *get_width;
+  if (!text) return 0;
+  if (!get_width) {
+    void *klass = find_class("TMProOld", "TMP_Text");
+    if (klass) get_width = A.class_get_method(klass, "get_preferredWidth", 0);
+  }
+  if (!get_width) return 0;
+  void *exc = NULL;
+  void *boxed = A.runtime_invoke(get_width, text, NULL, &exc);
   if (exc || !boxed) return 0;
   *out = *(float *)((char *)boxed + 16);
   return 1;
@@ -561,7 +607,9 @@ static void repair_clipped_location(void *self, const char *utf8) {
 
 typedef enum { HOOK_LABEL = 1, HOOK_BUTTON = 2, HOOK_FONT = 3, HOOK_BOOT = 4,
  HOOK_START_GAME = 5, HOOK_TMP_TEXT = 6, HOOK_TWEAK_REFRESH = 7,
- HOOK_HUD_LAYOUT = 8, HOOK_APPLY_CAMERA = 9, HOOK_TAB_SLIDE = 10 } HookId;
+  HOOK_HUD_LAYOUT = 8, HOOK_APPLY_CAMERA = 9, HOOK_TAB_SLIDE = 10,
+  HOOK_ANY_RENDERER = 11, HOOK_EFFECTIVE_ALPHA = 12,
+  HOOK_CENTER_DIALOGUE = 13 } HookId;
 
 // HKDualScreen object offsets (official dump, TypeDefIndex 10287).
 #define HKD_ATTR_CAMERA       0x458
@@ -578,6 +626,14 @@ typedef enum { HOOK_LABEL = 1, HOOK_BUTTON = 2, HOOK_FONT = 3, HOOK_BOOT = 4,
 #define HKD_SLIDE_DIR         0x17C
 #define HKD_SLIDE_START_CAM   0x180
 #define HKD_SLIDE_CAM_VALID   0x18C
+#define HKD_DLG_RENDERERS     0x318
+#define HKD_DLG_TMP           0x330
+#define HKD_DLG_RECT          0x340
+#define HKD_DLG_NAME_CLONE    0x3A0
+#define HKD_DLG_NAME_TMPS     0x3B0
+#define HKD_PROMPT_CAMERA     0x450
+#define HKD_DLG_NAME_ROUTED   0x8E8
+#define HKD_DLG_OPEN          0x8C8
 
 static float g_prev_camera_position[3];
 static int g_prev_camera_position_ok;
@@ -587,9 +643,177 @@ static int g_gear_probe_logs;
 static int g_gear_fix_logs;
 static void *g_hud_diag_self;
 static void *g_slide_diag_self;
+static void *g_dlg_diag_self;
+// The original name card is animated upwards while its box opens.  Our
+// bottom-screen clone copies those positions, and a transient empty TMP
+// measurement adds one tiny/sunken frame of its own.  Keep the clone hidden
+// until its on-screen geometry has settled, then let it appear directly at its
+// final top-left anchor.  Hide by TMP alpha, NOT renderer.enabled: the layout
+// uses enabled renderer bounds, so disabling them would corrupt its own fit.
+static void *g_dlg_name_seen_clone;
+static int g_dlg_name_phase;          // 0 = not active, 1 = settling/hidden, 2 = shown
+static int g_dlg_name_stable;
+static int g_dlg_name_prev_valid;
+static float g_dlg_name_prev_screen[2], g_dlg_name_prev_scale;
+static int g_dlg_name_gate_logs;
 static float g_gear_last_s, g_gear_last_x, g_gear_last_y, g_gear_last_half;
 static int g_gear_last_open = -1;
 static void *g_gear_last_frame_root;
+static int g_gate_depth, g_gate_fix_logs;
+static void *g_gate_root, *g_gate_renderer;
+static int g_dlg_frame_active;
+static void *g_dlg_text_object;
+static int g_dlg_text_phase;       // 0 = new, 1 = holding first glyphs, 2 = shown
+static int g_dlg_text_hold_calls;
+static int g_dlg_text_logs;
+
+// NPC dialogue (v1.0.0).  Upstream CenterDialogue centres its prompt camera on
+// the union of every renderer below the box, including TMP's generated text
+// renderer ("New Game Object").  While a line is revealed that renderer's
+// left edge is fixed and its bounds grow to the right, so the camera glides
+// right and settles with the ornaments to the right of the final text.
+//
+// The ornament axis is constant (Fleur Top / Fleur Bot are fixed art).  Keep
+// the camera on that axis and position the entire text rect so its eventual
+// full width is centred there.  The full width comes from TMP's
+// preferredWidth, which corresponds to final render-bounds width by a fixed,
+// measured factor for HK's standard 7.2-point dialogue font.  Using the full
+// width, rather than the typewriter's partial visible bounds, prevents both
+// the outward tug and the return.
+static void stabilize_dialogue_frame(void *self) {
+  if (!self) return;
+  if (!*(unsigned char *)((char *)self + HKD_DLG_OPEN)) {
+    g_dlg_frame_active = 0;
+    g_dlg_text_object = NULL;
+    g_dlg_text_phase = 0;
+    g_dlg_text_hold_calls = 0;
+    return;
+  }
+  void *tmp = *(void **)((char *)self + HKD_DLG_TMP);
+  void *rect = *(void **)((char *)self + HKD_DLG_RECT);
+  void *cam = *(void **)((char *)self + HKD_PROMPT_CAMERA);
+  void *arr = *(void **)((char *)self + HKD_DLG_RENDERERS);
+  if (!tmp || !rect || !cam || !arr) return;
+  int n = *(int *)((char *)arr + 0x18);
+  if (n <= 0 || n > 256) return;
+  if (g_dlg_text_object != tmp) {
+    g_dlg_text_object = tmp;
+    g_dlg_text_phase = 0;
+    g_dlg_text_hold_calls = 0;
+  }
+  void **items = (void **)((char *)arr + 0x20);
+  float frame_x = 0.0f, text_min_x = 0.0f, text_cx = 0.0f;
+  int have_frame = 0, have_text = 0;
+  void *text_renderer = NULL;
+  float best_width = 0.0f;
+  for (int i = 0; i < n; ++i) {
+    void *rr = items[i];
+    if (!rr) continue;
+    char *name = diagnostic_object_name(rr);
+    if (!name) continue;
+    float b[6] = {0};
+    if (strcmp(name, "Fleur Top") == 0 && renderer_world_bounds(rr, b)) {
+      frame_x = b[0];
+      have_frame = 1;
+    } else if (strcmp(name, "New Game Object") == 0 && renderer_world_bounds(rr, b)) {
+      float width = b[3] * 2.0f;
+      if (width > best_width && b[1] > 4.0f && b[1] < 7.0f) {
+        best_width = width;
+        text_min_x = b[0] - b[3];
+        text_cx = b[0];
+        text_renderer = rr;
+        have_text = 1;
+      }
+    }
+    g_free(name);
+  }
+  if (!have_frame) return;
+  float pref = 0.0f;
+  int have_pref = tmp_preferred_width(tmp, &pref) && pref > 0.01f && pref < 200.0f;
+  float old_cam[3] = {0}, cam_pos[3] = {0};
+  void *cam_t = component_transform(cam);
+  if (!cam_t || !transform_world_position(cam_t, old_cam)) return;
+  memcpy(cam_pos, old_cam, sizeof(cam_pos));
+  float cam_delta = frame_x - old_cam[0];
+  int moved_cam = 0, moved_name = 0;
+  int aligned = 0;
+  if (have_pref && have_text && text_renderer) {
+    // preferredWidth 34.890 -> final Renderer bounds width 13.0528 world
+    // units on the 1280x960 bottom camera.  This ratio is independent of
+    // how many glyphs the typewriter has uncovered so far.
+    const float world_per_pref = 0.374113f;
+    float world_width = pref * world_per_pref;
+    if (world_width > 0.5f && world_width < 30.0f) {
+      // text_min_x includes any previous correction, so this is a feedback
+      // correction which reaches zero after the first successful move.
+      float final_cx = text_min_x + world_width * 0.5f;
+      float shift = frame_x - final_cx;
+      if (fabsf(shift) <= 0.0001f) {
+        aligned = 1;
+      } else if (fabsf(shift) < 3.0f) {
+        float rp[3] = {0};
+        if (transform_world_position(rect, rp)) {
+          rp[0] += shift;
+          aligned = transform_set_world_position(rect, rp);
+          if (aligned) text_cx += shift;
+        }
+      }
+    }
+  }
+  // For the first few frames TMP exposes preferredWidth=0 while already
+  // drawing glyphs at the uncentred origin.  Hold only those glyphs by TMP
+  // alpha until the width is known (normally ~0.5 s on this device), then
+  // move the rect and restore alpha in the same callback.  Renderers stay
+  // enabled throughout so bounds and the separately gated name are untouched.
+  if (g_dlg_text_phase != 2) {
+    g_dlg_text_phase = 1;
+    if (aligned) {
+      tmp_text_set_alpha(tmp, 1.0f);
+      g_dlg_text_phase = 2;
+      if (g_dlg_text_logs < 4) {
+        rp_log(TAG, "dialogue text: centered first reveal pref=%.3f axis=%.4f textX=%.4f waited=%d",
+               pref, frame_x, text_cx, g_dlg_text_hold_calls);
+        ++g_dlg_text_logs;
+      }
+    } else {
+      ++g_dlg_text_hold_calls;
+      // Safety fallback for an unexpected TMP variant: never leave the body
+      // permanently invisible if preferredWidth is unavailable.
+      if (g_dlg_text_hold_calls > 90) {
+        tmp_text_set_alpha(tmp, 1.0f);
+        g_dlg_text_phase = 2;
+        if (g_dlg_text_logs < 4) {
+          rp_log(TAG, "dialogue text: width unavailable; restored after %d calls", g_dlg_text_hold_calls);
+          ++g_dlg_text_logs;
+        }
+      } else {
+        tmp_text_set_alpha(tmp, 0.0f);
+      }
+    }
+  }
+  // When we pull the camera back to the ornament axis during the opening
+  // refresh, carry the already-positioned speaker-name clone by the same
+  // world delta so its on-screen position does not change.
+  if (fabsf(cam_delta) > 0.00005f) {
+    cam_pos[0] = frame_x;
+    moved_cam = transform_set_world_position(cam_t, cam_pos);
+    if (moved_cam) {
+      void *name = *(void **)((char *)self + HKD_DLG_NAME_CLONE);
+      if (name) {
+        float np[3] = {0};
+        if (transform_world_position(name, np)) {
+          np[0] += cam_delta;
+          moved_name = transform_set_world_position(name, np);
+        }
+      }
+    }
+  }
+  if (!g_dlg_frame_active) {
+    g_dlg_frame_active = 1;
+    rp_log(TAG, "dialogue frame anchored: axis=%.4f oldCameraX=%.4f pref=%.3f movedCamera=%d movedName=%d",
+           frame_x, old_cam[0], pref, moved_cam, moved_name);
+  }
+}
 
 static void hide_settings_overlay(void) {
   if (!g_vm) return;
@@ -672,6 +896,16 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
     g_hud_diag_self = gum_invocation_context_get_nth_argument(ic, 0);
   if (id == HOOK_TAB_SLIDE)
     g_slide_diag_self = gum_invocation_context_get_nth_argument(ic, 0);
+  if (id == HOOK_CENTER_DIALOGUE)
+    g_dlg_diag_self = gum_invocation_context_get_nth_argument(ic, 0);
+  if (id == HOOK_ANY_RENDERER) {
+    // AnyRendererDrawing is an instance method: arg0 is HKDualScreen, arg1
+    // is the tutorial Transform being inspected.
+    g_gate_root = gum_invocation_context_get_nth_argument(ic, 1);
+    ++g_gate_depth;
+  }
+  if (id == HOOK_EFFECTIVE_ALPHA)
+    g_gate_renderer = gum_invocation_context_get_nth_argument(ic, 0);
   if (id == HOOK_FONT) {
     ensure_cjk_font();
     if (!g_settings_shown) {
@@ -802,10 +1036,219 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
   g_free(utf8);
 }
 
+// The upstream Mod pane hit-tests only the tight TMP bounds of a row/button
+// (plus roughly half a world unit).  The visible labels are narrow, and the
+// gaps between columns/rows are consequently dead.  Keep the upstream
+// selection and two-tap confirmation semantics intact, but make the entire
+// row and each action button a comfortable target: remap a clean single tap
+// to the centre of the real renderer.  The table is consumed in libhkgpu by
+// HKAux.getCleanTapX/Y; drag/scroll coordinates are not affected.
+// libhkgpu is loaded separately by HKAux.  Resolve its optional exports at
+// runtime rather than leaving undefined symbols in this library (the Android
+// linker does not allow an undefined symbol from a later plugin lookup).
+typedef void (*hk_menu_reset_fn)(void);
+typedef void (*hk_menu_add_fn)(float, float, float, float, float, float);
+static hk_menu_reset_fn g_menu_reset;
+static hk_menu_add_fn g_menu_add;
+static void menu_touch_import(void) {
+  static void *gpu;
+  if (!g_menu_reset) {
+    // Promote the already-loaded GPU plugin into the global group.  It is
+    // opened by HKAux in a local group, so RTLD_DEFAULT alone cannot see it.
+    if (!gpu) gpu = dlopen("libhkgpu.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!gpu) gpu = dlopen("libhkgpu.so", RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
+    if (gpu) g_menu_reset = (hk_menu_reset_fn)dlsym(gpu, "hkMenuTouchReset");
+    if (gpu) g_menu_add = (hk_menu_add_fn)dlsym(gpu, "hkMenuTouchAdd");
+  }
+}
+static int g_menu_touch_logged;
+static void update_menu_touch_targets(void *self) {
+  menu_touch_import();
+  if (!self || !g_menu_reset || !g_menu_add) return;
+  if (!*(unsigned char *)((char *)self + 0x734)) {
+    g_menu_reset();
+    g_menu_touch_logged = 0;
+    return;
+  }
+  void *cam = *(void **)((char *)self + HKD_ATTR_CAMERA);
+  float s = 0.0f, cp[3] = {0};
+  if (!cam || !camera_orthographic_size(cam, &s) || s < 0.01f) { g_menu_reset(); return; }
+  void *ct = component_transform(cam);
+  if (!ct || !transform_world_position(ct, cp)) { g_menu_reset(); return; }
+  // TweaksPaneTick sets aspect = BOTTOM_W/BOTTOM_H, orthographic = true,
+  // rect = (0,0,1,1), and places the camera at the pane centre.  The GL blit
+  // maps normalised viewport coordinates directly to the 1280x960 touch area.
+  float halfW = s * (1240.0f / 1080.0f);
+  g_menu_reset();
+  int nlog = 0;
+  // Action buttons are only visible/meaningful for a selected save-state row.
+  int sel = *(int *)((char *)self + 0x7F4);
+  if (sel >= 19 && sel <= 22) {
+    const int offs[3] = {0x7D0, 0x7D8, 0x7E0};
+    for (int i = 0; i < 3; ++i) {
+      void *r = *(void **)((char *)self + offs[i]);
+      float b[6];
+      if (!r || !renderer_world_bounds(r, b)) continue;
+      float nx = 0.5f + (b[0] - cp[0]) / (2.0f * halfW);
+      float ny = 0.5f - (b[1] - cp[1]) / (2.0f * s);
+      if (ny < 0.16f || ny > 0.84f) continue;
+      // The three right-hand buttons form one full-width action column.  The
+      // tap area is wide, while the value handed upstream is the actual TMP
+      // centre inside its original hit box.
+      g_menu_add(0.82f, ny, 0.20f, 0.034f, nx, ny);
+      if (!g_menu_touch_logged) { nlog++; rp_log(TAG, "menu touch target action %d renderer=(%.4f,%.4f) -> norm=(%.4f,%.4f)", i, b[0], b[1], nx, ny); }
+    }
+  }
+  void *list = *(void **)((char *)self + 0x788);
+  if (list) {
+    void *items = *(void **)((char *)list + 0x10);
+    int n = *(int *)((char *)list + 0x18);
+    if (items && n > 0 && n <= 40) {
+      for (int i = 0; i < n; ++i) {
+        char *it = (char *)items + 0x20 + i * 24;
+        void *r = *(void **)(it + 8);
+        int id = *(int *)(it + 16);
+        float b[6];
+        if (!r || id < 0 || !renderer_world_bounds(r, b)) continue;
+        float nx = 0.5f + (b[0] - cp[0]) / (2.0f * halfW);
+        float ny = 0.5f - (b[1] - cp[1]) / (2.0f * s);
+        if (ny < 0.18f || ny > 0.84f) continue;
+        // Whole left pane (labels and values).  The lookup rectangle covers
+        // the pane, but the remapped point is the actual TMP centre so the
+        // upstream Renderer.bounds hit-test is guaranteed to succeed.
+        g_menu_add(0.32f, ny, 0.32f, 0.039f, nx, ny);
+        if (!g_menu_touch_logged) { nlog++; rp_log(TAG, "menu touch target row id=%d renderer=(%.4f,%.4f) -> norm=(%.4f,%.4f)", id, b[0], b[1], nx, ny); }
+      }
+    }
+  }
+  if (!g_menu_touch_logged) {
+    g_menu_touch_logged = 1;
+    rp_log(TAG, "menu touch targets installed (camera=(%.3f,%.3f) ortho=%.3f)", cp[0], cp[1], s);
+  }
+}
+
 static void on_leave(GumInvocationContext *ic, gpointer user_data) {
   (void)user_data;
   HookId id = (HookId)GPOINTER_TO_INT(GUM_IC_GET_FUNC_DATA(ic, gpointer));
   if (id == HOOK_TWEAK_REFRESH && g_tweak_refresh_depth > 0) --g_tweak_refresh_depth;
+  if (id == HOOK_ANY_RENDERER) {
+    if (g_gate_depth > 0) --g_gate_depth;
+    return;
+  }
+  if (id == HOOK_EFFECTIVE_ALPHA) {
+    if (g_gate_depth > 0 && g_gate_root && g_gate_renderer) {
+      // Focus_prompt_temp has a helper particle renderer named "New Game
+      // Object" whose alpha stays 1 after the prompt, icon, and label have
+      // faded to zero. Upstream's alpha gate then treats the finished
+      // tutorial as drawing forever, hides both companion cameras, and
+      // leaves the lower screen black until a scene change rebuilds the HUD.
+      // While the tutorial root is being evaluated, exclude that residual
+      // renderer from the effective-alpha test. The actual displayed parts
+      // still fade normally (threshold 0.08), so the prompt appears while it
+      // is shown and the HUD returns as soon as it has faded.
+      GumArm64CpuContext *cpu = (GumArm64CpuContext *)ic->cpu_context;
+      if (cpu) {
+        char *root_name = diagnostic_object_name(g_gate_root);
+        if (root_name && strcmp(root_name, "Focus_prompt_temp") == 0) {
+          char *renderer_name = diagnostic_object_name(g_gate_renderer);
+          if (renderer_name && strcmp(renderer_name, "New Game Object") == 0) {
+            cpu->v[0].s = 0.0f;
+            if (g_gate_fix_logs < 4) {
+              ++g_gate_fix_logs;
+              rp_log(TAG, "tutorial fade gate: ignored residual renderer after prompt fade");
+            }
+          }
+          g_free(renderer_name);
+        }
+        g_free(root_name);
+      }
+    }
+    return;
+  }
+  if (id == HOOK_CENTER_DIALOGUE) {
+    // CenterDialogue has just placed the bottom-screen speaker-name clone.
+    // Its source card has an opening slide, and for one frame an empty TMP
+    // bounds fallback makes the clone shrink to its 30% floor and dip towards
+    // the middle.  Those samples cannot be repaired by a little smoothing:
+    // any visible intermediate frame is the jump the user sees.  Gate only
+    // the renderers and reveal the unmodified finished layout once it settles.
+    void *self = g_dlg_diag_self;
+    if (!self) return;
+    stabilize_dialogue_frame(self);
+    void *clone = *(void **)((char *)self + HKD_DLG_NAME_CLONE);
+    int routed = *(unsigned char *)((char *)self + HKD_DLG_NAME_ROUTED);
+    if (!routed || !clone) {
+      g_dlg_name_phase = 0;
+      g_dlg_name_seen_clone = NULL;
+      g_dlg_name_stable = 0;
+      g_dlg_name_prev_valid = 0;
+      return;
+    }
+    if (g_dlg_name_seen_clone != clone) {
+      g_dlg_name_phase = 0;
+      g_dlg_name_seen_clone = clone;
+      g_dlg_name_stable = 0;
+      g_dlg_name_prev_valid = 0;
+    }
+    if (g_dlg_name_phase == 2) return;
+    g_dlg_name_phase = 1;
+    void *cam = *(void **)((char *)self + HKD_PROMPT_CAMERA);
+    static void *g_clone_local;
+    float cl[3] = {0}, cp[3] = {0}, camp[3] = {0}, s = 0.0f;
+    int gl = transform_vec3_get(clone, "get_localScale", &g_clone_local, cl);
+    int gcp = transform_world_position(clone, cp);
+    int gs = camera_orthographic_size(cam, &s);
+    int gcamp = transform_world_position(component_transform(cam), camp);
+    if (gl && gcp && gs && gcamp && s > 0.01f) {
+      float sx = (cp[0] - camp[0]) / (s * 1280.0f / 960.0f) * 640.0f + 640.0f;
+      float sy = (camp[1] + s - cp[1]) / (2.0f * s) * 960.0f;
+      if (g_dlg_name_prev_valid &&
+          fabsf(sx - g_dlg_name_prev_screen[0]) < 0.12f &&
+          fabsf(sy - g_dlg_name_prev_screen[1]) < 0.12f &&
+          fabsf(cl[0] - g_dlg_name_prev_scale) < 0.0001f) {
+        ++g_dlg_name_stable;
+      } else {
+        g_dlg_name_stable = 0;
+      }
+      g_dlg_name_prev_screen[0] = sx;
+      g_dlg_name_prev_screen[1] = sy;
+      g_dlg_name_prev_scale = cl[0];
+      g_dlg_name_prev_valid = 1;
+      if (g_dlg_name_stable >= 2) {
+        g_dlg_name_phase = 2;
+        // Restore the text alpha in the release frame. Renderers and their
+        // bounds stayed enabled throughout, so the settled layout is the
+        // original final top-left one (not a geometry perturbed by hiding).
+        void *tm = *(void **)((char *)self + HKD_DLG_NAME_TMPS);
+        if (tm) {
+          int n = *(int *)((char *)tm + 0x18);
+          if (n > 8) n = 8;
+          void **items = (void **)((char *)tm + 0x20);
+          for (int i = 0; i < n; ++i)
+            if (items[i]) tmp_text_set_alpha(items[i], 1.0f);
+        }
+        if (g_dlg_name_gate_logs < 12) {
+          ++g_dlg_name_gate_logs;
+          rp_log(TAG, "speaker name gate: revealed at settled top-left screen=(%.1f,%.1f) scale=%.4f", sx, sy, cl[0]);
+        }
+        return;
+      }
+    } else {
+      g_dlg_name_stable = 0;
+      g_dlg_name_prev_valid = 0;
+    }
+    // Hide only the clone's three TMP parts. Keep their Renderers enabled so
+    // CenterDialogue continues to measure and place the real final geometry.
+    void *tm = *(void **)((char *)self + HKD_DLG_NAME_TMPS);
+    if (tm) {
+      int n = *(int *)((char *)tm + 0x18);
+      if (n > 8) n = 8;
+      void **items = (void **)((char *)tm + 0x20);
+      for (int i = 0; i < n; ++i)
+        if (items[i]) tmp_text_set_alpha(items[i], 0.0f);
+    }
+    return;
+  }
   if (id == HOOK_TAB_SLIDE && g_slide_diag_samples < 90) {
     void *self = g_slide_diag_self;
     void *outgoing = self ? *(void **)((char *)self + HKD_SLIDE_OUT) : NULL;
@@ -913,6 +1356,7 @@ static void on_leave(GumInvocationContext *ic, gpointer user_data) {
       }
     }
   }
+  if (id == HOOK_HUD_LAYOUT) update_menu_touch_targets(g_hud_diag_self);
   if (id == HOOK_HUD_LAYOUT && g_area_title_tmp) {
     // Runs immediately after HKDualScreen.PositionHudStrip. That method
     // sets the title's centre at the right margin because its cached
@@ -1002,6 +1446,9 @@ static const char *hook_debug_name(HookId id) {
     case HOOK_HUD_LAYOUT: return "HKDualScreen.PositionHudStrip";
     case HOOK_APPLY_CAMERA: return "HKDualScreen.ApplyCompanionCamera";
     case HOOK_TAB_SLIDE: return "HKDualScreen.TabSlideTick";
+    case HOOK_ANY_RENDERER: return "HKDualScreen.AnyRendererDrawing";
+    case HOOK_EFFECTIVE_ALPHA: return "HKDualScreen.EffectiveAlpha";
+    case HOOK_CENTER_DIALOGUE: return "HKDualScreen.CenterDialogue";
     default: return "unknown hook";
   }
 }
@@ -1052,13 +1499,16 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(g_interceptor, listener, base + 0x01AF2748ULL, HOOK_HUD_LAYOUT);
   attach_hook(g_interceptor, listener, base + RVA_APPLY_COMPANION_CAMERA, HOOK_APPLY_CAMERA);
   attach_hook(g_interceptor, listener, base + RVA_TAB_SLIDE_TICK, HOOK_TAB_SLIDE);
+  attach_hook(g_interceptor, listener, base + 0x01B05A74ULL, HOOK_ANY_RENDERER);
+  attach_hook(g_interceptor, listener, base + 0x01B05CB4ULL, HOOK_EFFECTIVE_ALPHA);
+  attach_hook(g_interceptor, listener, base + 0x01B039E8ULL, HOOK_CENTER_DIALOGUE);
   gum_interceptor_end_transaction(g_interceptor);
-	rp_log(TAG, "agent hooks committed (r9: launcher-synced settings overlay)");
+    rp_log(TAG, "agent hooks committed (v1.0.0: stable centered dialogue)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-	rp_log(TAG, "libhkrpduo loaded (v9)");
+    rp_log(TAG, "libhkrpduo loaded (v1.0.0)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);
