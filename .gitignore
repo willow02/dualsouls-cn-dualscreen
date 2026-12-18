@@ -21,3 +21,4 @@ work*/
 **/obj/
 **/__pycache__/
 *.pyc
+tests/hk_logic.wasm
