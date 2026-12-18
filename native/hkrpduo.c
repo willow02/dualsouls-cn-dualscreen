@@ -323,6 +323,21 @@ static int tmp_preferred_width(void *text, float *out) {
   return 1;
 }
 
+static int tmp_text_bounds(void *text, float out[6]) {
+  static void *get_bounds_fn;
+  if (!text) return 0;
+  if (!get_bounds_fn) {
+    void *klass = find_class("TMProOld", "TMP_Text");
+    if (klass) get_bounds_fn = A.class_get_method(klass, "get_bounds", 0);
+  }
+  if (!get_bounds_fn) return 0;
+  void *exc = NULL;
+  void *boxed = A.runtime_invoke(get_bounds_fn, text, NULL, &exc);
+  if (exc || !boxed) return 0;
+  memcpy(out, (char *)boxed + 16, sizeof(float) * 6);
+  return 1;
+}
+
 static void *new_managed_string(const char *utf8) {
   if (!A.string_new || !utf8) return NULL;
   return A.string_new(utf8);
@@ -737,26 +752,57 @@ static void stabilize_dialogue_frame(void *self) {
   float cam_delta = frame_x - old_cam[0];
   int moved_cam = 0, moved_name = 0;
   int aligned = 0;
-  if (have_pref && have_text && text_renderer) {
-    // preferredWidth 34.890 -> final Renderer bounds width 13.0528 world
-    // units on the 1280x960 bottom camera.  This ratio is independent of
-    // how many glyphs the typewriter has uncovered so far.
+  float layout_width = 0.0f;
+  float layout_cx = 0.0f;
+  if (have_pref) {
+    // Let TMP tell us the complete layout width from the first frame instead
+    // of deriving it from preferredWidth, whose scale depends on the font.
+    float tb[6] = {0};
+    if (tmp_text_bounds(tmp, tb)) {
+      layout_width = tb[3] * 2.0f;
+      layout_cx = tb[0];
+    }
+  }
+  // Keep the validated proportional path for long wrapped speeches (layout
+  // width about 13 world units): its preferredWidth estimate was calibrated
+  // on those, and restoring this branch avoids changing their 1.0.0 layout.
+  if (have_pref && have_text && text_renderer && layout_width > 8.0f) {
     const float world_per_pref = 0.374113f;
-    float world_width = pref * world_per_pref;
-    if (world_width > 0.5f && world_width < 30.0f) {
-      // text_min_x includes any previous correction, so this is a feedback
-      // correction which reaches zero after the first successful move.
-      float final_cx = text_min_x + world_width * 0.5f;
-      float shift = frame_x - final_cx;
+    float legacy_width = pref * world_per_pref;
+    if (legacy_width > 0.5f && legacy_width < 30.0f) {
+      float legacy_cx = text_min_x + legacy_width * 0.5f;
+      float legacy_shift = frame_x - legacy_cx;
+      if (fabsf(legacy_shift) <= 0.0001f) aligned = 1;
+      else if (fabsf(legacy_shift) < 3.0f) {
+        float rp_legacy[3] = {0};
+        if (transform_world_position(rect, rp_legacy)) {
+          rp_legacy[0] += legacy_shift;
+          aligned = transform_set_world_position(rect, rp_legacy);
+          if (aligned) text_cx += legacy_shift;
+        }
+      }
+    }
+  }
+  // Short single-line Chinese lore inscriptions (layout width 6.75 here) have
+  // a much narrower visible glyph run than TMP's paragraph bounds.  Centring
+  // those bounds puts the visible ink left of the ornament axis by 68.5 px on
+  // the 1280x960 output.  This measured trailing gap, proportional to the
+  // layout width, puts the first visible glyph at x=437 and the completed
+  // line at x=437..843 (centre 640), while the preview remains on screen.
+  const float layout_ink_bias = layout_width * 0.1244f;
+  if (!aligned && have_pref && layout_width > 0.5f && layout_width < 8.0f) {
+    float rp[3] = {0};
+    if (transform_world_position(rect, rp)) {
+      // rp.x includes any previous correction, so this is a feedback
+      // correction reaching zero once the ink is centred.
+      float final_cx = rp[0] + layout_cx;
+      float shift = frame_x + layout_ink_bias - final_cx;
       if (fabsf(shift) <= 0.0001f) {
         aligned = 1;
-      } else if (fabsf(shift) < 3.0f) {
-        float rp[3] = {0};
-        if (transform_world_position(rect, rp)) {
-          rp[0] += shift;
-          aligned = transform_set_world_position(rect, rp);
-          if (aligned) text_cx += shift;
-        }
+      } else if (fabsf(shift) < 30.0f) {
+        rp[0] += shift;
+        aligned = transform_set_world_position(rect, rp);
+        if (aligned) text_cx += shift;
       }
     }
   }
