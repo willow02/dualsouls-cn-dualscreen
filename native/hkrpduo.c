@@ -249,6 +249,51 @@ static int transform_set_world_position(void *tr, const float pos[3]) {
   return exc == NULL;
 }
 
+// Convert a point from a Transform's local space to world space.  TMP's
+// get_textBounds returns a local-space Bounds; TransformPoint is what the
+// game's own TryTmpGlyphBoundsWorld uses before laying out cloned details.
+static int transform_point(void *tr, const float point[3], float out[3]) {
+  static void *transform_point_fn;
+  if (!transform_point_fn) {
+    void *klass = find_class("UnityEngine", "Transform");
+    if (klass) transform_point_fn = A.class_get_method(klass, "TransformPoint", 1);
+  }
+  if (!transform_point_fn || !tr) return 0;
+  float value[3] = { point[0], point[1], point[2] };
+  void *args[1] = { value };
+  void *exc = NULL;
+  void *boxed = A.runtime_invoke(transform_point_fn, tr, args, &exc);
+  if (exc || !boxed) return 0;
+  memcpy(out, (char *)boxed + 16, sizeof(float) * 3);
+  return 1;
+}
+
+static int transform_child_count(void *tr) {
+  static void *get_count;
+  if (!get_count) {
+    void *klass = find_class("UnityEngine", "Transform");
+    if (klass) get_count = A.class_get_method(klass, "get_childCount", 0);
+  }
+  if (!get_count || !tr) return -1;
+  void *exc = NULL;
+  void *boxed = A.runtime_invoke(get_count, tr, NULL, &exc);
+  if (exc || !boxed) return -1;
+  return *(int *)((char *)boxed + 16);
+}
+
+static void *transform_get_child(void *tr, int index) {
+  static void *get_child;
+  if (!get_child) {
+    void *klass = find_class("UnityEngine", "Transform");
+    if (klass) get_child = A.class_get_method(klass, "GetChild", 1);
+  }
+  if (!get_child || !tr) return NULL;
+  int arg = index;
+  void *args[1] = { &arg };
+  void *exc = NULL;
+  return A.runtime_invoke(get_child, tr, args, &exc);
+}
+
 static int renderer_world_bounds(void *renderer, float out[6]) {
   static void *get_bounds;
   if (!get_bounds) {
@@ -639,7 +684,7 @@ typedef enum { HOOK_LABEL = 1, HOOK_BUTTON = 2, HOOK_FONT = 3, HOOK_BOOT = 4,
  HOOK_START_GAME = 5, HOOK_TMP_TEXT = 6, HOOK_TWEAK_REFRESH = 7,
   HOOK_HUD_LAYOUT = 8, HOOK_APPLY_CAMERA = 9, HOOK_TAB_SLIDE = 10,
   HOOK_ANY_RENDERER = 11, HOOK_EFFECTIVE_ALPHA = 12,
-  HOOK_CENTER_DIALOGUE = 13 } HookId;
+  HOOK_CENTER_DIALOGUE = 13, HOOK_POLL_TOUCH = 14 } HookId;
 
 // HKDualScreen object offsets (official dump, TypeDefIndex 10287).
 #define HKD_ATTR_CAMERA       0x458
@@ -672,8 +717,10 @@ static int g_gear_diag_logs;
 static int g_gear_probe_logs;
 static int g_gear_fix_logs;
 static void *g_hud_diag_self;
+static void *g_poll_diag_self;
 static void *g_slide_diag_self;
 static void *g_dlg_diag_self;
+static void *g_seen_tmp_name, *g_seen_tmp_desc;
 // The original name card is animated upwards while its box opens.  Our
 // bottom-screen clone copies those positions, and a transient empty TMP
 // measurement adds one tiny/sunken frame of its own.  Keep the clone hidden
@@ -933,6 +980,8 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
   // instead of depending on the post-call argument snapshot.
   if (id == HOOK_HUD_LAYOUT)
     g_hud_diag_self = gum_invocation_context_get_nth_argument(ic, 0);
+  if (id == HOOK_POLL_TOUCH)
+    g_poll_diag_self = gum_invocation_context_get_nth_argument(ic, 0);
   if (id == HOOK_TAB_SLIDE)
     g_slide_diag_self = gum_invocation_context_get_nth_argument(ic, 0);
   if (id == HOOK_CENTER_DIALOGUE)
@@ -999,6 +1048,12 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
     void *str = gum_invocation_context_get_nth_argument(ic, 1);
     char *utf8 = managed_to_utf8(str);
     if (!utf8) return;
+    {
+      char *oname = diagnostic_object_name(self);
+      if (oname && strcmp(oname, "Text Name") == 0) g_seen_tmp_name = self;
+      if (oname && strcmp(oname, "Text Desc") == 0) g_seen_tmp_desc = self;
+      g_free(oname);
+    }
     int in_tweaks = g_tweak_refresh_depth > 0;
     // r6 diagnostics: the area-title label is cloned from the game's TMP
     // template.  Record real in-game text assignments (originals only) so we
@@ -1163,6 +1218,119 @@ static void update_menu_touch_targets(void *self) {
   if (!g_menu_touch_logged) {
     g_menu_touch_logged = 1;
     rp_log(TAG, "menu touch targets installed (camera=(%.3f,%.3f) ortho=%.3f)", cp[0], cp[1], s);
+  }
+}
+
+// World-space bounds of a TMP object's actual text geometry.  Renderer.bounds
+// on the bottom-screen clones is not a substitute for this: for these TMP
+// objects it reports a zero-extent box at the transform pivot, which made the
+// upstream layout code place details at the pivot instead of the glyphs.
+static int tmp_tight_world_bounds(void *text, void *tr, float mn[3], float mx[3]) {
+  float b[6] = {0};
+  if (!text || !tr || !tmp_text_tight_bounds(text, b)) return 0;
+  float lo[3] = { b[0] - b[3], b[1] - b[4], b[2] - b[5] };
+  float hi[3] = { b[0] + b[3], b[1] + b[4], b[2] + b[5] };
+  float a[3] = {0}, c[3] = {0};
+  if (!transform_point(tr, lo, a) || !transform_point(tr, hi, c)) return 0;
+  mn[0] = fminf(a[0], c[0]); mn[1] = fminf(a[1], c[1]); mn[2] = fminf(a[2], c[2]);
+  mx[0] = fmaxf(a[0], c[0]); mx[1] = fmaxf(a[1], c[1]); mx[2] = fmaxf(a[2], c[2]);
+  return 1;
+}
+
+// Bottom-screen TMP.Renderer.bounds reports a zero-extent box for the cloned
+// charm details.  The upstream layout consequently anchors their transforms at
+// the local pivot, far outside the screen.  Re-anchor the real glyph bounds
+// (TMP.TextBounds transformed to world space) at the intended top-left, and
+// apply the same original correction to the charm-cost pips container.
+// This remains idempotent when upstream lays out the pane again.
+static void *g_cfix_tn, *g_cfix_dt, *g_cfix_pips;
+static int g_cfix_valid;
+static float g_cfix_name_left, g_cfix_name_top, g_cfix_desc_left, g_cfix_desc_top;
+static float g_cfix_shift_x, g_cfix_shift_y;
+static float g_cfix_last_np[3], g_cfix_last_dp[3], g_cfix_pip_base[3];
+
+static void repair_bottom_details(void *self) {
+  if (!self) return;
+  int tab = *(int *)((char *)self + 0xA0);
+  int sel_kind = *(int *)((char *)self + 0x630);
+
+  if (tab == 2 && sel_kind == 1 && *(int *)((char *)self + 0x634) > 0) {
+    void *nt = *(void **)((char *)self + 0x30);
+    void *dt = *(void **)((char *)self + 0x38);
+    void *pips = *(void **)((char *)self + 0x58);
+    if (nt && dt && g_seen_tmp_name && g_seen_tmp_desc &&
+        component_transform(g_seen_tmp_name) == nt &&
+        component_transform(g_seen_tmp_desc) == dt) {
+      float np[3] = {0}, dp[3] = {0}, nmin[3], nmax[3], dmin[3], dmax[3];
+      if (transform_world_position(nt, np) && transform_world_position(dt, dp) &&
+          tmp_tight_world_bounds(g_seen_tmp_name, nt, nmin, nmax) &&
+          tmp_tight_world_bounds(g_seen_tmp_desc, dt, dmin, dmax)) {
+        int applied = g_cfix_valid && g_cfix_tn == nt && g_cfix_dt == dt &&
+          fabsf(np[0] - g_cfix_last_np[0]) < 0.002f &&
+          fabsf(np[1] - g_cfix_last_np[1]) < 0.002f &&
+          fabsf(dp[0] - g_cfix_last_dp[0]) < 0.002f &&
+          fabsf(dp[1] - g_cfix_last_dp[1]) < 0.002f;
+        if (!applied) {
+          g_cfix_tn = nt; g_cfix_dt = dt;
+          g_cfix_name_left = np[0]; g_cfix_name_top = np[1];
+          g_cfix_desc_left = dp[0]; g_cfix_desc_top = dp[1];
+          g_cfix_shift_x = g_cfix_name_left - nmin[0];
+          g_cfix_shift_y = g_cfix_name_top - nmax[1];
+        }
+        float ndx = g_cfix_name_left - nmin[0];
+        float ndy = g_cfix_name_top - nmax[1];
+        float ddx = g_cfix_desc_left - dmin[0];
+        float ddy = g_cfix_desc_top - dmax[1];
+        float nnew[3] = { np[0] + ndx, np[1] + ndy, np[2] };
+        float dnew[3] = { dp[0] + ddx, dp[1] + ddy, dp[2] };
+        transform_set_world_position(nt, nnew);
+        transform_set_world_position(dt, dnew);
+        memcpy(g_cfix_last_np, nnew, sizeof(nnew));
+        memcpy(g_cfix_last_dp, dnew, sizeof(dnew));
+        g_cfix_valid = 1;
+        if (pips) {
+          float pp[3] = {0};
+          if (transform_world_position(pips, pp)) {
+            if (g_cfix_pips != pips) {
+              g_cfix_pips = pips;
+              memcpy(g_cfix_pip_base, pp, sizeof(pp));
+            }
+            float ptarget[3] = { g_cfix_pip_base[0] + g_cfix_shift_x,
+                                 g_cfix_pip_base[1] + g_cfix_shift_y,
+                                 g_cfix_pip_base[2] };
+            transform_set_world_position(pips, ptarget);
+          }
+        }
+      }
+    }
+    return;
+  }
+  g_cfix_valid = 0;
+  g_cfix_tn = g_cfix_dt = g_cfix_pips = NULL;
+
+  // The upstream inventory control prompt used zero-extent Renderer bounds
+  // for the TMP name.  Keep its glyph and verb placement, but move the
+  // description below their real rendered bottom when they would overlap.
+  if (tab == 1 && sel_kind == 0 &&
+      *(unsigned char *)((char *)self + 0x6B0) &&
+      *(unsigned char *)((char *)self + 0x6A8)) {
+    void *tdt = *(void **)((char *)self + 0x688);
+    void *glyph = *(void **)((char *)self + 0x648);
+    void *cfgobj = *(void **)((char *)self + 0x870);
+    if (tdt && glyph && cfgobj && g_seen_tmp_desc &&
+        component_transform(g_seen_tmp_desc) == tdt) {
+      float dp[3] = {0}, dmin[3], dmax[3], gb[6] = {0};
+      if (transform_world_position(tdt, dp) &&
+          tmp_tight_world_bounds(g_seen_tmp_desc, tdt, dmin, dmax) &&
+          renderer_world_bounds(glyph, gb)) {
+        float gap = ((float *)cfgobj)[0x1EC / 4];
+        float desired_top = gb[1] - gb[4] - gap;
+        if (dmax[1] > desired_top + 0.002f) {
+          float dnew[3] = { dp[0], dp[1] + desired_top - dmax[1], dp[2] };
+          transform_set_world_position(tdt, dnew);
+        }
+      }
+    }
   }
 }
 
@@ -1443,6 +1611,21 @@ static void on_leave(GumInvocationContext *ic, gpointer user_data) {
              right_extent, old_x, pos[0], sc[0], b[3] * 2.0f);
     }
   }
+  if (id == HOOK_HUD_LAYOUT) {
+    void *self = g_hud_diag_self;
+    void *cam = self ? *(void **)((char *)self + HKD_ATTR_CAMERA) : NULL;
+    float cp[3] = {0}, ortho = 0.0f;
+    if (self && transform_world_position(component_transform(cam), cp) &&
+        camera_orthographic_size(cam, &ortho) && ortho > 0.01f) {
+      repair_bottom_details(self);
+    }
+  }
+  if (id == HOOK_POLL_TOUCH && g_poll_diag_self) {
+    // PositionHudStrip runs before PollTouch in Tick.  Selecting a charm
+    // re-runs the upstream layout from PollTouch; repair immediately so the
+    // reset-to-pivot intermediate state is never presented on the aux screen.
+    repair_bottom_details(g_poll_diag_self);
+  }
 }
 
 static int load_api(void) {
@@ -1488,6 +1671,7 @@ static const char *hook_debug_name(HookId id) {
     case HOOK_ANY_RENDERER: return "HKDualScreen.AnyRendererDrawing";
     case HOOK_EFFECTIVE_ALPHA: return "HKDualScreen.EffectiveAlpha";
     case HOOK_CENTER_DIALOGUE: return "HKDualScreen.CenterDialogue";
+    case HOOK_POLL_TOUCH: return "HKDualScreen.PollTouch";
     default: return "unknown hook";
   }
 }
@@ -1541,13 +1725,14 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(g_interceptor, listener, base + 0x01B05A74ULL, HOOK_ANY_RENDERER);
   attach_hook(g_interceptor, listener, base + 0x01B05CB4ULL, HOOK_EFFECTIVE_ALPHA);
   attach_hook(g_interceptor, listener, base + 0x01B039E8ULL, HOOK_CENTER_DIALOGUE);
+  attach_hook(g_interceptor, listener, base + 0x01B1AEECULL, HOOK_POLL_TOUCH);
   gum_interceptor_end_transaction(g_interceptor);
-  rp_log(TAG, "agent hooks committed (v1.0.2: typewriter centered dialogue)");
+  rp_log(TAG, "agent hooks committed (v1.0.4: stable text layout and dialogue fixes)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-  rp_log(TAG, "libhkrpduo loaded (v1.0.2)");
+  rp_log(TAG, "libhkrpduo loaded (v1.0.4)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);
