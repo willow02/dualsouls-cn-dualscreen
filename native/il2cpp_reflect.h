@@ -60,12 +60,22 @@ typedef struct {
   int dlg_rs, dlg_tmp, dlg_rt, dlg_name_clone, dlg_name_clone_tmps,
       prompt_cam, attr_cam, lore_dialogue_open, dlg_name_routed;
   int last_tap_seq, sel, sel_kind, sel_id, sel_other;
-  int ctrl_my_glyph, ctrl_td_t, ctrl_placed, ctrl_active;
+  int ctrl_my_glyph, ctrl_my_verb_t, ctrl_my_verb_tmp;
+  int ctrl_td_t, ctrl_placed, ctrl_active;
   int tweaks_open, gear_t, hud_gear_anchor, hud_gear_h, hud_gear_ok;
   int tweaks_root, tweak_rows, tw_val_rows;
   int tw_act_save_r, tw_act_load_r, tw_act_del_r, tw_sel;
   int aux, cfg;
-  int equipped_charms, layout_ctrl_gap;
+  int equipped_charms, layout_ctrl_gap, layout_ctrl_band;
+  // Map framing and charm typography are optional: a metadata miss disables
+  // only that repair and never the localization/equipment features.
+  int map_clone, map_fit_is_area, fit, fit_center, fit_ortho, fit_valid;
+  // Live map pan metadata.  Vector2 members are inline (two contiguous
+  // floats); the bookmark below records the offset of the first component.
+  // Missing metadata disables only the 1x drag bridge and wider clamp.
+  int map_user_zoom, map_user_pan, drag_last_n, drag_last_valid;
+  int pinch_last_dist, reset_anim_t, reset_start_zoom, reset_start_pan;
+  int map_reset_r, layout_map_pinch, layout_tab_band;
 } HkFieldOffsets;
 extern HkFieldOffsets hkf;
 
@@ -109,6 +119,7 @@ int transform_set_world_position(void *tr, const float pos[3]);
 int transform_point(void *tr, const float point[3], float out[3]);
 int transform_child_count(void *tr);
 void *transform_get_child(void *tr, int index);
+int transform_is_within(void *tr, void *ancestor);
 int renderer_world_bounds(void *renderer, float out[6]);
 int renderer_enabled(void *renderer);
 int tmp_text_set_alpha(void *text, float alpha);

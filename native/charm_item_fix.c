@@ -31,9 +31,12 @@ static void *g_cfix_tn, *g_cfix_dt, *g_cfix_pips;
 static int g_cfix_pip_charm, g_cfix_pip_count;
 static float g_cfix_pip_targets[8][3];
 static int g_cfix_valid;
-static float g_cfix_name_left, g_cfix_name_top, g_cfix_desc_left, g_cfix_desc_top;
+static float g_cfix_name_left, g_cfix_name_top;
 static float g_cfix_shift_x, g_cfix_shift_y;
-static float g_cfix_last_np[3], g_cfix_last_dp[3], g_cfix_pip_base[3];
+static float g_cfix_pip_base[3];
+static int g_ctrl_align_logs;
+static float g_ctrl_logged_gb[6];
+static int g_ctrl_has_logged_gb;
 
 void charm_item_repair_details(void *self) {
   if (!self) return;
@@ -51,28 +54,48 @@ void charm_item_repair_details(void *self) {
       if (transform_world_position(nt, np) && transform_world_position(dt, dp) &&
           tmp_tight_world_bounds(zh_l10n_seen_tmp_name(), nt, nmin, nmax) &&
           tmp_tight_world_bounds(zh_l10n_seen_tmp_desc(), dt, dmin, dmax)) {
-        int applied = g_cfix_valid && g_cfix_tn == nt && g_cfix_dt == dt &&
-          fabsf(np[0] - g_cfix_last_np[0]) < 0.002f &&
-          fabsf(np[1] - g_cfix_last_np[1]) < 0.002f &&
-          fabsf(dp[0] - g_cfix_last_dp[0]) < 0.002f &&
-          fabsf(dp[1] - g_cfix_last_dp[1]) < 0.002f;
-        if (!applied) {
+        // The detail band is a property of the live layout, not of an item.
+        // Upstream's Renderer.bounds estimate can be stale for the first frame
+        // of a selection (long descriptions and wider names expose this), so a
+        // new raw pivot must not overwrite anchors already measured on this
+        // same cloned pair.  Keep those anchors while switching charms; only
+        // a new pane/pair establishes them.  The residual below is still
+        // recomputed from every selection's freshly measured tight glyph box.
+        if (!g_cfix_valid || g_cfix_tn != nt || g_cfix_dt != dt) {
           g_cfix_tn = nt; g_cfix_dt = dt;
           g_cfix_name_left = np[0]; g_cfix_name_top = np[1];
-          g_cfix_desc_left = dp[0]; g_cfix_desc_top = dp[1];
-          g_cfix_shift_x = g_cfix_name_left - nmin[0];
-          g_cfix_shift_y = g_cfix_name_top - nmax[1];
         }
-        float ndx = g_cfix_name_left - nmin[0];
-        float ndy = g_cfix_name_top - nmax[1];
-        float ddx = g_cfix_desc_left - dmin[0];
-        float ddy = g_cfix_desc_top - dmax[1];
+        // Text Name is the stable anchor.  Its raw pivot is the shared
+        // nameLeftX/nameY target set by LayoutCharmsRedesign.  Text Desc's
+        // raw pivot is computed from a separate Renderer.bounds read that can
+        // still contain the previous charm's box, so it is NOT a valid shared
+        // left edge or top.  Derive both from the measured title instead:
+        // same left edge, with the description's measured top box below the
+        // title's.  The upstream 9pt name / 6.5pt description baselines are
+        // separated by pitch * compCharmsNameDY; expressed through the live
+        // TMP box this is 1.15625 * title height.  Basing it on that height
+        // keeps the spacing scale-aware and independent of the item, text
+        // length, or screen pixels.
+        const double title_box[4] = {nmin[0], nmin[1], nmax[0], nmax[1]};
+        const double desc_box[4] = {dmin[0], dmin[1], dmax[0], dmax[1]};
+        double ndx_d = 0, ndy_d = 0, ddx_d = 0, ddy_d = 0;
+        if (!hk_charm_detail_shifts(title_box, desc_box,
+                                    g_cfix_name_left, g_cfix_name_top,
+                                    1.15625, 16.0,
+                                    &ndx_d, &ndy_d, &ddx_d, &ddy_d)) {
+          rp_log(TAG, "charm detail layout: rejecting implausible TMP boxes");
+          return;
+        }
+        const float ndx = (float)ndx_d;
+        const float ndy = (float)ndy_d;
+        const float ddx = (float)ddx_d;
+        const float ddy = (float)ddy_d;
+        g_cfix_shift_x = ndx;
+        g_cfix_shift_y = ndy;
         float nnew[3] = { np[0] + ndx, np[1] + ndy, np[2] };
         float dnew[3] = { dp[0] + ddx, dp[1] + ddy, dp[2] };
         transform_set_world_position(nt, nnew);
         transform_set_world_position(dt, dnew);
-        memcpy(g_cfix_last_np, nnew, sizeof(nnew));
-        memcpy(g_cfix_last_dp, dnew, sizeof(dnew));
         g_cfix_valid = 1;
         if (pips) {
           float pp[3] = {0};
@@ -125,26 +148,137 @@ void charm_item_repair_details(void *self) {
   g_cfix_pip_charm = -1;
   g_cfix_pip_count = 0;
 
+  // Items without a prompt never populate the upstream ctrlT* measurements.
+  // Its Renderer.bounds fallback therefore leaves the cloned description at
+  // the wrong height (visible on the city crest).  The localization recorder
+  // also sees the native menu's identically named TMPs, so first prove that
+  // BOTH observed components live under our own pane clone.  The native charm
+  // menu deliberately puts its illustration between title and description;
+  // treating its TMPs as bottom-screen details would pull that description up
+  // over the illustration.  An unverifiable hierarchy is never modified.
+  // Re-measure every frame: switching between prompted and unprompted items
+  // must neither retain a correction nor feed back into the next layout.
+  if (tab == 1 && !*(unsigned char *)((char *)self + hkf.ctrl_active)) {
+    void *name_tmp = zh_l10n_seen_tmp_name();
+    void *desc_tmp = zh_l10n_seen_tmp_desc();
+    void *name_tr = name_tmp ? component_transform(name_tmp) : NULL;
+    void *desc_tr = desc_tmp ? component_transform(desc_tmp) : NULL;
+    void *pane_go = *(void **)((char *)self + hkf.pane_clone);
+    void *pane_tr = pane_go ? gameobject_transform(pane_go) : NULL;
+    void *cfgobj = *(void **)((char *)self + hkf.cfg);
+    float nmin[3], nmax[3], dmin[3], dmax[3], dp[3] = {0};
+    if (name_tr && desc_tr && pane_tr &&
+        transform_is_within(name_tr, pane_tr) &&
+        transform_is_within(desc_tr, pane_tr) &&
+        cfgobj && hkf.layout_ctrl_band &&
+        transform_world_position(desc_tr, dp) &&
+        tmp_tight_world_bounds(name_tmp, name_tr, nmin, nmax) &&
+        tmp_tight_world_bounds(desc_tmp, desc_tr, dmin, dmax)) {
+      double shift_y = 0.0;
+      const double band = *(float *)((char *)cfgobj + hkf.layout_ctrl_band);
+      // A generous sanity guard: real layout corrections are a few world
+      // units, while stale data can be off by millions or not finite at all.
+      if (hk_detail_desc_shift_y((double)nmin[1], (double)nmax[1],
+                                 (double)dmin[1], (double)dmax[1],
+                                 band, 16.0, &shift_y)) {
+        // The bounds arrive as float-backed Vector3 components.  After the
+        // layout settles, re-reading them can leave a sub-millipixel residual
+        // that cannot change the rounded world position; do not churn it.
+        if (fabs(shift_y) < 0.002) shift_y = 0.0;
+        float moved = (float)((double)dp[1] + shift_y);
+        if (isfinite(moved) &&
+            (shift_y == 0.0 ||
+             transform_set_world_position(desc_tr, (float[3]){dp[0], moved, dp[2]}))) {
+          static int placement_logs;
+          if (shift_y != 0.0 && placement_logs < 8) {
+            placement_logs++;
+            rp_log(TAG, "unhinted detail: measured titleBottom=%.5f descTop=%.5f -> shiftY=%.5f band=%.5f",
+                   nmin[1], dmax[1], shift_y, band);
+          }
+        }
+      }
+    }
+  }
+
   // The upstream inventory control prompt used zero-extent Renderer bounds
-  // for the TMP name.  Keep its glyph and verb placement, but move the
-  // description below their real rendered bottom when they would overlap.
-  if (tab == 1 && sel_kind == 0 &&
+  // for the cloned TMP verb.  Measure the real glyph and verb bounds, centre
+  // them vertically, and then keep the description below the lower of their
+  // real rendered bottoms.
+  if (tab == 1 &&
       *(unsigned char *)((char *)self + hkf.ctrl_active) &&
       *(unsigned char *)((char *)self + hkf.ctrl_placed)) {
     void *tdt = *(void **)((char *)self + hkf.ctrl_td_t);
     void *glyph = *(void **)((char *)self + hkf.ctrl_my_glyph);
+    void *verb_tmp = *(void **)((char *)self + hkf.ctrl_my_verb_tmp);
+    void *verb_t = *(void **)((char *)self + hkf.ctrl_my_verb_t);
     void *cfgobj = *(void **)((char *)self + hkf.cfg);
     if (tdt && glyph && cfgobj && zh_l10n_seen_tmp_desc() &&
         component_transform(zh_l10n_seen_tmp_desc()) == tdt) {
-      float dp[3] = {0}, dmin[3], dmax[3], gb[6] = {0};
+      float dp[3] = {0}, dmin[3], dmax[3], gb[6] = {0}, vmin[3], vmax[3];
       if (transform_world_position(tdt, dp) &&
           tmp_tight_world_bounds(zh_l10n_seen_tmp_desc(), tdt, dmin, dmax) &&
           renderer_world_bounds(glyph, gb)) {
         float gap = ((float *)((char *)cfgobj + hkf.layout_ctrl_gap))[0];
-        float desired_top = gb[1] - gb[4] - gap;
-        if (dmax[1] > desired_top + 0.002f) {
+        int glyph_valid = gb[4] > 0.0f;
+        int verb_aligned = 0;
+        double shift_y = 0.0;
+        float glyph_bottom = gb[1] - gb[4];
+        int verb_pair = glyph_valid && verb_tmp && verb_t &&
+                        component_transform(verb_tmp) == verb_t;
+        if (!g_ctrl_has_logged_gb || memcmp(g_ctrl_logged_gb, gb, sizeof(gb)) != 0) {
+          memcpy(g_ctrl_logged_gb, gb, sizeof(gb));
+          g_ctrl_has_logged_gb = 1;
+          g_ctrl_align_logs = 0;
+        }
+        if (glyph_valid && verb_tmp && verb_t &&
+            verb_pair &&
+            tmp_tight_world_bounds(verb_tmp, verb_t, vmin, vmax) &&
+            hk_ctrl_vertical_center_shift((double)vmin[1], (double)vmax[1],
+                                          (double)(gb[1] - gb[4]),
+                                          (double)(gb[1] + gb[4]), &shift_y)) {
+          float vp[3] = {0};
+          if (transform_world_position(verb_t, vp)) {
+            double target_y = (double)vp[1] + shift_y;
+            if (isfinite((float)target_y) && fabs(shift_y) < 1.0e6) {
+              float moved = (float)target_y;
+              // Upstream reasserts its old cached position every tick; when a
+              // frame is already aligned this is a no-op and stays idempotent.
+              if (shift_y == 0.0 || transform_set_world_position(verb_t, (float[3]){vp[0], moved, vp[2]})) {
+                vmin[1] += (float)shift_y;
+                vmax[1] += (float)shift_y;
+                verb_aligned = 1;
+              }
+            }
+          }
+        }
+        float desired_top = glyph_bottom - gap;
+        double limit = 0.0;
+        int have_limit = 0;
+        if (verb_aligned &&
+            hk_ctrl_desc_top_limit((double)vmin[1], (double)glyph_bottom,
+                                   (double)gap, &limit) &&
+            isfinite((float)limit)) {
+          desired_top = (float)limit;
+          have_limit = 1;
+        } else if (glyph_valid) {
+          // No usable verb measurement this frame: never pull the description
+          // upward past the previously safe glyph-only limit.
+          have_limit = 1;
+        }
+        if (have_limit && dmax[1] > desired_top + 0.002f) {
           float dnew[3] = { dp[0], dp[1] + desired_top - dmax[1], dp[2] };
           transform_set_world_position(tdt, dnew);
+        }
+        if (g_ctrl_align_logs < 4) {
+          g_ctrl_align_logs++;
+          rp_log(TAG, "control prompt bounds: glyphValid=%d pair=%d glyphCenter=(%.5f,%.5f) glyphExt=(%.5f,%.5f) verbY=[%.5f,%.5f] glyphY=[%.5f,%.5f] verbX=[%.5f,%.5f] glyphX=[%.5f,%.5f] shiftY=%.5f aligned=%d descTopLimit=%.5f gap=%.5f",
+                 glyph_valid, verb_pair, gb[0], gb[1], gb[3], gb[4],
+                 verb_aligned ? vmin[1] - (float)shift_y : 0.0f,
+                 verb_aligned ? vmax[1] - (float)shift_y : 0.0f,
+                 gb[1] - gb[4], gb[1] + gb[4],
+                 verb_aligned ? vmin[0] : 0.0f, verb_aligned ? vmax[0] : 0.0f,
+                 gb[0] - gb[3], gb[0] + gb[3], shift_y, verb_aligned,
+                 desired_top, gap);
         }
       }
     }

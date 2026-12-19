@@ -160,6 +160,29 @@ void *transform_get_child(void *tr, int index) {
   return A.runtime_invoke(get_child, tr, args, &exc);
 }
 
+// Ownership test for TMP components harvested by the localization hook.
+// Several unrelated menus use the same object names ("Text Name"/"Text Desc"):
+// only the HKDualScreen clone rooted at paneClone is ours to re-layout.  Walk
+// the engine's own parent links rather than guessing object or hierarchy
+// offsets, and fail closed if the hierarchy cannot be read.
+int transform_is_within(void *tr, void *ancestor) {
+  static void *get_parent;
+  if (!get_parent) {
+    void *klass = find_class("UnityEngine", "Transform");
+    if (klass) get_parent = A.class_get_method(klass, "get_parent", 0);
+  }
+  if (!get_parent || !tr || !ancestor) return 0;
+  void *cur = tr;
+  for (int depth = 0; depth < 128 && cur; ++depth) {
+    if (cur == ancestor) return 1;
+    void *exc = NULL;
+    void *parent = A.runtime_invoke(get_parent, cur, NULL, &exc);
+    if (exc || !parent) return 0;
+    cur = parent;
+  }
+  return 0;
+}
+
 int renderer_world_bounds(void *renderer, float out[6]) {
   static void *get_bounds;
   if (!get_bounds) {
@@ -408,7 +431,9 @@ int hk_reflect_resolve(void) {
     rp_log(TAG, "reflection: nested Selection metadata unavailable");
     ok = 0;
   }
-  HF(hkf.ctrl_my_glyph, "ctrlMyGlyph"); HF(hkf.ctrl_td_t, "ctrlTdT");
+  HF(hkf.ctrl_my_glyph, "ctrlMyGlyph");
+  HF(hkf.ctrl_my_verb_t, "ctrlMyVerbT"); HF(hkf.ctrl_my_verb_tmp, "ctrlMyVerbTmp");
+  HF(hkf.ctrl_td_t, "ctrlTdT");
   HF(hkf.ctrl_placed, "ctrlPlaced"); HF(hkf.ctrl_active, "ctrlActive");
   HF(hkf.tweaks_open, "tweaksOpen"); HF(hkf.gear_t, "gearT");
   HF(hkf.hud_gear_anchor, "hudGearAnchor"); HF(hkf.hud_gear_h, "hudGearH");
@@ -419,7 +444,50 @@ int hk_reflect_resolve(void) {
   HF(hkf.aux, "aux"); HF(hkf.cfg, "cfg");
   hkf.equipped_charms = hk_field(pd, "equippedCharms");
   hkf.layout_ctrl_gap = hk_field(layout, "compCtrlGap");
+  hkf.layout_ctrl_band = hk_field(layout, "compCtrlBand");
   if (!hkf.equipped_charms || !hkf.layout_ctrl_gap) ok = 0;
+  // Optional map-fit metadata.  Inline FitResult member offsets are recovered
+  // the same way as Selection above.  These fields are additive and an older
+  // or differently laid out game binary simply leaves that repair inactive.
+  hkf.map_clone = hk_field(hkd, "mapClone");
+  hkf.map_fit_is_area = hk_field(hkd, "mapFitIsArea");
+  hkf.map_user_zoom = hk_field(hkd, "mapUserZoom");
+  hkf.map_user_pan = hk_field(hkd, "mapUserPan");
+  hkf.drag_last_n = hk_field(hkd, "dragLastN");
+  hkf.drag_last_valid = hk_field(hkd, "dragLastValid");
+  hkf.pinch_last_dist = hk_field(hkd, "pinchLastDist");
+  hkf.reset_anim_t = hk_field(hkd, "resetAnimT");
+  hkf.reset_start_zoom = hk_field(hkd, "resetStartZoom");
+  hkf.reset_start_pan = hk_field(hkd, "resetStartPan");
+  hkf.map_reset_r = hk_field(hkd, "mapResetR");
+  hkf.layout_map_pinch = hk_field(layout, "compMapPinch");
+  hkf.layout_tab_band = hk_field(layout, "compTabBandY");
+  hkf.fit = hk_field(hkd, "fit");
+  if (hkf.fit) {
+    void *ff = A.class_get_field_from_name(hkd, "fit");
+    void *ft = ff && A.field_get_type ? A.field_get_type(ff) : NULL;
+    void *fc = ft && A.class_from_type ? A.class_from_type(ft) : NULL;
+    if (fc) {
+      int center_rel = hk_field(fc, "center");
+      int ortho_rel = hk_field(fc, "ortho");
+      int valid_rel = hk_field(fc, "valid");
+      const int value_header = 16;
+      // `center` is the first inline member, so its relative offset is zero.
+      // Do not confuse that valid zero with a missing field: test the raw
+      // metadata offsets before removing the value-type object header.
+      hkf.fit_center = center_rel ? hkf.fit + (center_rel >= value_header ? center_rel - value_header : center_rel) : 0;
+      hkf.fit_ortho = ortho_rel ? hkf.fit + (ortho_rel >= value_header ? ortho_rel - value_header : ortho_rel) : 0;
+      hkf.fit_valid = valid_rel ? hkf.fit + (valid_rel >= value_header ? valid_rel - value_header : valid_rel) : 0;
+    }
+  }
+  rp_log(TAG, "reflection: optional map/fit metadata clone=%d area=%d fit=%d/%d/%d/%d",
+         hkf.map_clone, hkf.map_fit_is_area, hkf.fit, hkf.fit_center,
+         hkf.fit_ortho, hkf.fit_valid);
+  rp_log(TAG, "reflection: map pan metadata zoom=%d pan=%d lastN=%d lastValid=%d resetR=%d pinchCfg=%d bandCfg=%d resetState=%d/%d/%d/%d",
+         hkf.map_user_zoom, hkf.map_user_pan, hkf.drag_last_n,
+         hkf.drag_last_valid, hkf.map_reset_r, hkf.layout_map_pinch,
+         hkf.layout_tab_band, hkf.pinch_last_dist, hkf.reset_anim_t,
+         hkf.reset_start_zoom, hkf.reset_start_pan);
   rp_log(TAG, "reflection: offsets %s (HKDualScreen, PlayerData, HKLayout)", ok ? "ready" : "incomplete");
   return ok;
 }

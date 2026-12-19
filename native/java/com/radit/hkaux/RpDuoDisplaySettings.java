@@ -2,7 +2,9 @@ package com.radit.hkaux;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -12,6 +14,9 @@ import android.graphics.PixelFormat;
 import android.graphics.Shader;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.StateListDrawable;
+import android.net.Uri;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -24,6 +29,7 @@ import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /**
  * RP Duo pre-launch display controls.  This class is injected into the
@@ -45,9 +51,13 @@ public final class RpDuoDisplaySettings {
     private static final int ZOOM_DEFAULT = 100;
     private static final int DX_LIMIT = 160;
     private static final int DY_LIMIT = 120;
+    private static final String TAG = "DualSoulsRP";
+    private static final String UPSTREAM_URL = "https://github.com/igawa6/dualsouls";
+    private static final String THIS_REPO_URL = "https://github.com/willow02/dualsouls-cn-dualscreen";
 
     private static Activity sActivity;
     private static Button sLauncher;
+    private static View sRepositoryLinks;
     private static SharedPreferences sPrefs;
     private static volatile boolean sGameStarted;
 
@@ -130,6 +140,96 @@ public final class RpDuoDisplaySettings {
         }
     }
 
+    private static Drawable repositoryLinkBackground(Context c) {
+        GradientDrawable normal = new GradientDrawable();
+        normal.setColor(Color.rgb(25, 27, 31));
+        normal.setCornerRadius(dp(c, 8));
+        normal.setStroke(dp(c, 1), Color.rgb(92, 96, 104));
+        GradientDrawable pressed = new GradientDrawable();
+        pressed.setColor(Color.rgb(43, 47, 54));
+        pressed.setCornerRadius(dp(c, 8));
+        pressed.setStroke(dp(c, 1), Color.rgb(150, 157, 169));
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[] { android.R.attr.state_pressed }, pressed);
+        states.addState(new int[] {}, normal);
+        return states;
+    }
+
+    /**
+     * Opens a repository in the user's browser.  A broken/missing browser or
+     * intent handler must never take down the game launcher.
+     */
+    private static void openRepository(final Activity activity, final String url) {
+        Log.i(TAG, "repository link clicked: " + url);
+        try {
+            Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            activity.startActivity(view);
+        } catch (ActivityNotFoundException e) {
+            Log.w(TAG, "no browser available for repository link: " + url, e);
+            Toast.makeText(activity.getApplicationContext(),
+                    "无法打开浏览器，请手动访问：\n" + url, Toast.LENGTH_LONG).show();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "could not open repository link: " + url, e);
+            Toast.makeText(activity.getApplicationContext(),
+                    "无法打开浏览器，请手动访问：\n" + url, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static Button repositoryButton(final Activity activity,
+                                           final String label, final String description,
+                                           final String url) {
+        Button b = new Button(activity);
+        b.setAllCaps(false);
+        b.setText(label);
+        b.setContentDescription(description);
+        b.setTextColor(Color.rgb(222, 228, 235));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setSingleLine(true);
+        b.setGravity(Gravity.CENTER);
+        b.setMinWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumWidth(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(activity, 14), 0, dp(activity, 14), 0);
+        b.setElevation(0);
+        b.setStateListAnimator(null);
+        b.setBackground(repositoryLinkBackground(activity));
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openRepository(activity, url);
+            }
+        });
+        return b;
+    }
+
+    private static void installRepositoryLinks(final Activity activity) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        Button upstream = repositoryButton(activity,
+                "原仓库 (igawa6/dualsouls)",
+                "在浏览器中打开原仓库 igawa6/dualsouls", UPSTREAM_URL);
+        Button thisRepo = repositoryButton(activity,
+                "本版仓库 (willow02/dualsouls-cn-dualscreen)",
+                "在浏览器中打开本版仓库 willow02/dualsouls-cn-dualscreen", THIS_REPO_URL);
+        LinearLayout.LayoutParams first = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(activity, 44));
+        first.rightMargin = dp(activity, 10);
+        row.addView(upstream, first);
+        row.addView(thisRepo, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(activity, 44)));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP);
+        // A secondary footer directly below the wide launcher/settings buttons.
+        // It occupies only the previously empty strip above the screen edge.
+        lp.setMargins(0, dp(activity, 418), 0, 0);
+        activity.addContentView(row, lp);
+        row.setVisibility(View.INVISIBLE);
+        sRepositoryLinks = row;
+    }
+
     /** Called from the injected UnityPlayerActivity.onCreate. */
     public static void install(final Activity activity) {
         if (activity == null) return;
@@ -184,6 +284,12 @@ public final class RpDuoDisplaySettings {
             // starting.  Defaults remain active and nativeConfigure still ran.
             sLauncher = null;
         }
+        try {
+            installRepositoryLinks(activity);
+        } catch (Throwable t) {
+            sRepositoryLinks = null;
+            Log.w(TAG, "repository links overlay unavailable", t);
+        }
     }
 
     /**
@@ -195,6 +301,7 @@ public final class RpDuoDisplaySettings {
         if (sGameStarted) return;
         final Activity a = sActivity;
         final Button b = sLauncher;
+        final View links = sRepositoryLinks;
         if (a == null || b == null) return;
         a.runOnUiThread(new Runnable() {
             @Override
@@ -210,6 +317,9 @@ public final class RpDuoDisplaySettings {
                     public void run() {
                         if (!sGameStarted && sLauncher == b) {
                             b.setVisibility(View.VISIBLE);
+                            if (links != null && sRepositoryLinks == links) {
+                                links.setVisibility(View.VISIBLE);
+                            }
                         }
                     }
                 }, 800L);
@@ -225,11 +335,13 @@ public final class RpDuoDisplaySettings {
         sGameStarted = true;
         final Activity a = sActivity;
         final Button b = sLauncher;
-        if (a == null || b == null) return;
+        final View links = sRepositoryLinks;
+        if (a == null) return;
         a.runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                b.setVisibility(View.GONE);
+                if (b != null) b.setVisibility(View.GONE);
+                if (links != null) links.setVisibility(View.GONE);
             }
         });
     }

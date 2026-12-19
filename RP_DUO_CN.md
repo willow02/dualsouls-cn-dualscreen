@@ -1,65 +1,68 @@
 # HK: Dual Souls — 汉化双屏增强版
 
-**发布版本：v1.0.6-hotfix2（正式发布）**
+**正式发布版本：v1.2.0**
 
 **副标题：完整汉化 · 双屏下屏显示与画面自由调节**
 
-基于上游 `igawa6/dualsouls` v1.0.3 的 ARM64 APK 重打包，是非官方补丁，不是 Unity 编辑器重新导出的安装包。包名保持 `igawa6.dualsouls`，可直接覆盖更新。
+基于上游 [`igawa6/dualsouls`](https://github.com/igawa6/dualsouls) v1.0.3 的 ARM64 APK 重打包，是非官方补丁，不是 Unity 编辑器重新导出的安装包。包名保持 `igawa6.dualsouls`，可直接覆盖更新。
 
-> **请使用本 hotfix2 取代 v1.0.6 和 v1.0.6-hotfix。** hotfix2 修复了在 Mod 菜单直接读取第 2 个存档槽后与 NPC（科尼法）交谈时立即闪退的问题，已正式发布到 [GitHub Releases](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.0.6-hotfix2)。
+> 本版在 v1.1.1 上为副屏地图增加 **1× 初始视野的单指拖动**，并为缩放后的拖动加入随实时地图/相机变化的边界夹取；保留原版双指缩放、RESET 动画、Mod 菜单滚动、底栏页签与护符/物品栏的全部既有修复。v1.2.0 通过本仓库 [GitHub Release v1.2.0](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.2.0) 正式发布。
+>
+> 自 v1.0.6-hotfix2 稳定基础以来的核心增强：启动器主页双仓库链接；物品栏 `PRESS` / `HOLD` / `TAP` 与按键图标的实测居中，以及无提示物品标题/说明排版修正；主屏原生护符、物品栏、地图、日志菜单的归属保护；副屏地图可见边界拟合居中、护符标题/说明/费用圆点稳定锚点；以及本版的 1× 地图单指拖动、实时动态边界夹取和无残留 `RESET`。
 
-## hotfix2：NPC 对话闪退
+## v1.2.0：1× 地图也能单指拖动，平移有实时边界
 
-- **现场与精确位置**：从 Mod 菜单读取第 2 个存档槽后，存档恢复到 `Fungus1_06` 的科尼法处。靠近并按“聆听”后进程立即消失；现场 tombstone 的 native 调用栈落在 `libhkrpduo.so` 的 `stabilize_dialogue_frame`。v1.0.6 拆分 `dialogue_fix.c` 时，把 v1.0.5 正确的 `g_free(name)` 抄成了 libc `free(name)`。`diagnostic_object_name()` 经 `g_utf16_to_utf8()` 返回 GLib 分配的字符串，不能交给 libc 堆释放；第一次对白排版读取 Renderer 名称时堆校验中止。
-- **修复**：`native/dialogue_fix.c` 使用匹配的 `g_free`。另外在 `dialogue_fix_on_center_leave` 中，调用前后都检查对白是否仍开启；关闭、姓名未路由或克隆缺失、相机或克隆变更时重置姓名门控和帧缓存，避免淡出回收后携带旧指针进入下一帧。
-- **真机复测**：最终签名包覆盖安装后，冷启动、打开 Mod、滚到存档格 2 并读取；再次走到同一个科尼法场景，触发第一轮对白。正文由空白/装饰逐渐逐字出现至完整居中，确认翻到第二页、进入地图购买询问；方向键选“否”后，继续推进拒绝语和告别页，正常退出。随后再次“聆听”发起第二轮对白，确认再次逐字显示、翻页、拒绝购买、告别并返回正常界面。跨多轮 PID 保持不变。
-- **回归**：Mod 菜单标题、分组、条目、数值、右侧详情与存档按钮正常中文并可点击；护符列表详情与右上已装备护符点击正常；物品栏旧骨钉标题、`PRESS`/按键图标和说明不重叠。主机纯 C 逻辑测试 55/55，既有存档恢复 Release 测试 20/20。未改 `hkgpu`、Java、DEX、游戏资产或真实存档；测试的读取均来自 Mod 快照。
+### 使用变化
 
-## 本次热修复
+- 打开下屏「地图」页，保持默认 1× 初始居中视野，单指按住空白地图区域向任意方向拖动即可平移。拖动松手后视图停在新的位置，顶部出现原有 `RESET`；点 `RESET` 会平滑回到初始居中状态，结束后 `RESET` 消失。
+- 1× 只接受地图内容区域的单指拖动；底栏的物品栏/地图/护符/日志页签、齿轮 Mod 入口、`RESET` 按钮与双指缩放继续按原有逻辑工作。菜单打开时的滑动不会带着底层地图一起平移。
+- 原版的双指缩放、缩放后拖动与 `RESET` 都保留。切到其他页签再回来，或切换游戏区域，地图回到该区域的初始适配视图。
 
-### 1. Mod 菜单中文消失
+### 实现
 
-- **根因**：最初 v1.0.6 在拆分本地化模块时，把 v1.0.5 已稳定使用的“每条译文一个持久 pin 的托管字符串缓存”改成了每次 `RefreshTweaksPane` 都调用 `new_managed_string` 创建临时字符串。Mod 面板约每 0.5 秒刷新一次，即使译文没有变化也会对全部克隆 TMP 标签、数值、详情和动作按钮重新赋值，导致旧字符串不断失去持久引用。还原时如果 TMP 的文本/字形缓存尚未重建，中文就没有可绘制内容；纯 ASCII 的 `>`、`1`、`|` 和标点仍由原 TMP 样式画出，正好对应事故截图的残留，也解释了为什么触摸、选中与面板布局仍正常。这个回归不在译文表、字体文件或 TMP 字体切换，而在字符串生命周期与刷新通知。
-- **修复 `native/zh_l10n.c/.h`**：恢复 v1.0.5 的持久缓存 `g_tweak_cached`（普通译文）与 `g_tweak_prefixed`（`>`／空格前缀的选中行），每条译文首次需要时创建一次，用 `gchandle_new(s, 1)` 保持存活，不再每半秒分配一个临时替换对象。每次成功翻译会设置线程局部的重排标记 `g_tweak_needs_reflow`。
-- **修复 `native/hkrpduo.c`**：在 `TMP_Text.set_text` 钩子返回后，调用新增的 `zh_l10n_reflow_tweak(self)`。一旦本次赋值使用了中文译文，就对接收它的 TMP 调用 `ForceMeshUpdate()`，明确重建字符、网格与可见几何。覆盖左侧行名、第二列数值、右侧标题/正文、红色删除动作以及状态按钮，避免后台返回后的脏标记遗漏。
-- **修复 `native/menu_touch.c`**：真机验收时另发现 v1.0.6 的新触摸表会跳过 `Renderer.bounds` 为零的克隆 TMP，使初始面板只登记 2 行。现在使用游戏原命中逻辑所用的对象中心/轴心生成触摸框，不再以宽高非零为前提。真机初始视图的可见行目标由 2 条增至 6 条；点击第 3 个功能组的“移动速度”能选中并把值从“原版”切到“+25%”，再切回“原版”。进入存档格后单击“保存到此格”只进入“再点一次：覆盖”的二次确认，未执行覆盖。
+- 原版 `MapPinchTick` 已经把拖动换算成 `mapUserPan`，但仅当 `mapUserZoom > 1.01` 时进入该分支；默认 1× 时单指拖动虽能记录触点，却不会产生平移。新增 [`native/map_pan.c`](native/map_pan.c) / [`native/map_pan.h`](native/map_pan.h)，钩住 `HKDualScreen.MapPinchTick` 与原相机更新 `ApplyCompanionCamera`。对 1× 拖动，在调用原函数前临时把缩放门控提到 `1.02`，让原版自己按真实相机比例计算屏幕位移、拖动起点、限幅输入与有效性标志；返回时立即恢复真正的 `mapUserZoom`。1× 原本会在相机更新时把平移压成 0，宿主随后以动态夹取结果回写 `mapUserPan` 并只平移正交相机，保留游戏自己的偏移、内层 Y 与 Z。
+- `map_pan_before_pinch` 经 `HKAux.getTouchCount/getT0X/getT0Y` 读取真实触摸（由 `libhkgpu` 映射到当前视口），只处理地图页、单指、底栏带以上的内容区域。`tweaksOpen` 或触点落在 `RESET` 渲染边界（沿用原版 0.6 单位拇指余量）时，在返回前撤销原版这一帧的平移并清 `dragLastValid`，因此缩放态滚动菜单或按住 `RESET` 拖动不会漂移底图；原版 clean-tap 仍负责打开菜单与复位。
+- **动态边界**：在相机更新后读取原版本次的 `FitResult.ortho`（`TryMapBounds` 含 1.05 留白的正方形包围）和最终相机正交尺寸/宽高比。地图半宽高取 `fit/1.05` 与该宽高比，视口半宽高取当前相机 `orthographicSize`；不按区域名、房间、进度或分辨率写死。纯几何函数 `hk_map_pan_limits` / `hk_map_clamp_pan` 位于 [`native/portable/hk_logic.c`](native/portable/hk_logic.c) / [`native/portable/hk_logic.h`](native/portable/hk_logic.h)，策略常数为 `visible=0.50`：每轴取 `max(内容半宽高, 视口半宽高)` 为最大平移；到边界时地图与视口重叠区仍占较小者的完整尺寸的至少一半，继续拖不会把地图整幅拖出屏幕。Mod 菜单内或 `RESET` 起手的手势不经过该夹取，避免底层暗图被菜单滚动带走。
+- **不留下复位尾巴**：验证中发现仅逐帧回写相机还不足以正确结束复位。`ResetMapViewAnimated` 在动画结束帧会把 `mapUserPan` 归零，1× 的旧相机计算又每帧把平移压缩为 0；若继续回写上一帧的微小插值余量，`RESET` 会一直亮着。最终状态机用 `g_base_pan_active` 记住自己的 1× 拖动，用 `g_reset_anim_live` 跟随原版 `resetAnimT` 做复位滑行；当动画到达 `1.0` 的那一帧 (`g_reset_just_completed`) 不再回写余量，缩放和位移都保持在原版的精确零值。另在离开地图页时同步清空缩放/平移、拖动和复位的瞬态量；触摸计数变为多点时取消 1× 桥接，恢复全由原版负责。
+- 字段仍由 `il2cpp_reflect` 运行时解析。本版新增解析并在固定 1.0.3 二进制上验证了 `mapUserZoom/mapUserPan/dragLastN/dragLastValid/pinchLastDist/resetAnimT/resetStartZoom/resetStartPan/mapResetR` 与 `HKLayout.compMapPinch/compTabBandY`；核心字段不全时不进入新桥接，区域拟合结果仍由既有 `fit`/`fit_ortho` 元数据解析。没有改动布局的版本不在此次真机验收范围内。
 
-### 2. 真机验证与限制
+## v1.2.0 真机验收摘要
 
-- 已安装并冷启动最终 hotfix APK：`v1.0.6 hotfix` 版本日志正常，`menu touch targets installed ... rows/targets=6`，未出现字段缺失、托管异常、hook 失败或致命错误日志。
-- **总开关关闭时**：菜单仍完整显示总标题、分组标题、两个可用条目及右侧解释；灰显的禁用项属于原逻辑。**总开关开启时**：行名、分组、数值、详情和按钮全部高亮为可读中文；截图见交付预览。
-- 修复前，事故现场截图只剩 ASCII 残留；修复候选在开启总开关后连续运行 75 秒，再按 Home 切到桌面并回到同一进程，菜单的全部中文、当前选中行、数值和右侧详情仍清晰显示。最终成品重新安装后再次验证冷启动、菜单显示、滚动到底部、存档格按钮点击，以及关闭总开关后的灰显状态。
-- **回归通过**：主机纯 C 逻辑 **55 passed / 0 failed**；已有 `HKSaves.Recovery.Tests` 的 Release 可执行程序 **20 passed / 0 failed**（本机有 .NET 运行时、无 SDK，直接运行已编译测试，未重编它）。
-- 最终 APK 冒烟：下屏区域标题“苍绿之径”位置正常；护符页点击指南针显示标题、正文与 1 个费用圆点；点击右上已装备指南针选择框正确移动并显示同一详情；下屏物品栏点击旧骨钉显示标题、`PRESS`／按键图标与说明，不与描述重叠。进程保持运行。
-- 事故前的初版并非每次都能人工复现；本机多次滚屏、切换总开关、等待和切后台均未重现空白。根因来自 v1.0.5→初版 v1.0.6 的代码差异、事故现场 ASCII 残留与刷新时序三者一致；修复针对确定的生命周期回归，并增加逐次强制重建作为防护。未对所有 Android/设备组合做长时间压力测试。
+设备为 Retroid Pocket Duo Lite Plus、Android 16 / ARM64、ADB `93c78bba`，主屏 1920×1080，副逻辑屏 1280×960，真机画面设置 4:3 / fit / 100%。最终签名的 v1.2.0 已覆盖安装并实际运行；设备端包 SHA-256 与交付 APK 完全一致，日志显示 `libhkrpduo loaded (v1.2.0)`。
 
-## v1.0.6 保留的模块化与反射架构
+| 最终 v1.2.0 真机操作 | 结果 |
+|---|---|
+| 真菌荒地，1× 单指右拖约 160 px 后等待 | 地图保持向右偏移；渲染亮区包围盒左缘 x=141 → 297（+156 px），`RESET` 出现；日志确认 `realZoom=1.00000`、`contentHalf=(8.7031,7.5801) viewHalf=(9.1383,7.9591) maxPan=(9.1383,7.9591)` |
+| 点 `RESET` 等 2 秒 | 返回 x=141 / y=220..769 的同一初始画面，`RESET` 消失 |
+| 泪水之城，1× 右拖后等 1.5 秒 | 保持平移：地图亮区 x=165..1249 → 320..1279（右缘自然移出视口），`RESET` 亮起 |
+| 泪水之城，1× 左拖后等 1.2 秒 | 地图向左移：x=165..1249 → 10..1094，`RESET` 亮起；反向与右拖对称 |
+| 同区域极限长拖 | 日志 `desired=(-7.7234,0) → (-7.4977,0) max=(7.4977,6.5302)`；画面只露右侧一段地图（亮区 x≈805..1279），未整幅消失；随后 `RESET` 回原居中 |
+| 放大状态（双指张开）再点 `RESET` | 放大画面正常、`RESET` 可见；点按后 2 秒回到 1× 初始居中，x=165..1249、y=239..764，`RESET` 消失，无残留微小平移 |
+| 1× 平移保持时改点护符、再点回地图 | 正常切页且未误触；回到地图是纯初始视图，无 `RESET`、无残留缩放/平移 |
+| 底栏带内横向滑动（1×） | 地图保持初始、`RESET` 不出现，底栏仍可正常点击 |
+| 同逻辑验证构建（v112d）：City 上/下拖 | 画面向上/下移动且出现 `RESET`，点按后回初始；v112e 在不带调试输出的最终 v1.2.0 同逻辑构建上复验了缩放态菜单与 `RESET` 起手拖动 |
 
-- **动态字段解析 `native/il2cpp_reflect.c/.h`**：运行时用 `il2cpp_class_get_field_from_name` / `il2cpp_field_get_offset` 解析 51 个 `HKDualScreen` 直接字段、嵌套值类型 `Selection` 的 `kind`、`charmN`、`invKey`，以及 `PlayerData.equippedCharms`、`HKLayout.compCtrlGap` 等；字段缺失或非法时记录并安全返回，不再在各模块散落 HKDualScreen 偏移常量。
-- **职责拆分**：`il2cpp_reflect` 负责 API/字段/托管辅助；`zh_l10n` 负责启动器与 Mod 文案和 CJK 字体；`dialogue_fix` 负责对白框、相机与打字机布局；`charm_item_fix` 负责护符详情/右上已装备图标和物品栏提示；`menu_touch` 负责菜单触摸目标；`hud_tutorial_fix` 负责区域标题、教程提示与齿轮锚点；`hkrpduo.c` 只保留装配、钩子分发、设置层和存档恢复；`portable/hk_logic.c/.h` 为可脱离 Android/IL2CPP 的主机逻辑。
-- **未改** `hkgpu.c`、Java 启动器、DEX、字体资源、游戏资产或存档格式；此前已修的中文页签、齿轮稳定、切换动画、对白居中、教程提示、护符/物品栏布局、启动器按钮时序、画面比例/缩放均保留。
-- 仍不可避免的底层 ABI：相对 `libil2cpp.so` 的 native 函数 RVA；boxed 值 +16、managed string 字符 +20、array 元素 +0x20、List 数组 +0x10/大小 +0x18 等 Unity/IL2CPP 内部布局。`menu_touch.c` 仍按运行时 `List<(Component,Renderer,int)>` 的 24 字节步长与 +8/+16 成员位置读取；`dialogue_fix.c` 仍读 TMP `textInfo +0x2D0` / `lineCount +0x2C`，`hud_tutorial_fix.c` 读 `m_transform +0x2E0`，字体桥读 `Font.m_Font +0x10`。这些不是 HKDualScreen 字段偏移，但不能跨游戏 ABI 升级直接假定不变。
+另外在最终包的缩放状态验证中，实际打开中文 Mod 菜单并上滑一行菜单（滚到自动地图等行）：菜单响应，关闭后底图位置与打开前相同（地图区平均像素差 MAE 0.13/255，无位移）；从 `RESET` 按钮起手拖动后地图与手势前保持相同亮区包围盒，单击 `RESET` 仍能干净返回。此项在最终逻辑的 v112e 验证构建（与 v1.2.0 只差临时诊断日志）完成；最终包已清除调试日志字符串，不含 `map touch dbg` / `map reset dbg`。
 
-## 发布文件
+自动验证：`tests/run_logic_tests.ps1` 用 NDK clang 重新编译同一份 `hk_logic.c` 为 WASM，**143 passed, 0 failed**。新增 `hk_map_pan_limits` / `hk_map_clamp_pan` 纯几何测试覆盖地图比视口大/小、两轴比例不同、留白系数、边界包含及零/负/非有限/极小输入保护；原有护符、物品栏、对白布局测试全部通过。存档恢复测试与 v1.1.1 相同，本版未改该模块。
 
-- APK：`HK-Dual-Souls-CN-DualScreen-v1.0.6-hotfix2.apk`，37,231,844 字节
-- APK SHA-256：`dd7472fadb6556f96257ebff786fdeed0388e9f3164ba2fe96bd5fb38b3012fc`
-- 包内 `lib/arm64-v8a/libhkrpduo.so`：3,009,600 字节，SHA-256 `0af00f48525a9da5f7b90685c8241cc51b1b27aa5c80f5e290f7478fd7e46306`
-- `lib/arm64-v8a/libhkgpu.so`：17,152 字节，SHA-256 `feeabb0b88608100a85de7fec25211b605ef87e119c3eaf83ec216f001316257`（未改）
-- `classes.dex`：195,160 字节，SHA-256 `818e55ede6124e0a552c856049b83567cf2e906e07680149fe5260d5156e601b`（未改）
-- 签名证书 `CN=Dual Souls RP Duo Community Patch`，SHA-256 `268c18cff9451df38e84ff3b708a62df0c607b0fbb8e6c8006d081c6f781dacd`（与此前同签名，可覆盖）。
-- `zipalign -c -p 4` 通过；ZIP 自检通过，41 项；`apksigner` 验证 APK Signature Scheme v2/v3 为 true。真机 `base.apk` 的 SHA-256 与本地成品一致。
-- 配套资产：`HK-Dual-Souls-CN-DualScreen-v1.0.6-hotfix2-source.zip`、`ReleaseNotes-v1.0.6-hotfix2-zh-CN.md`、`Validation-v1.0.6-hotfix2-zh-CN.md`、`preview-01` 至 `preview-05` 真机预览图、`SHA256SUMS.txt`；以正式 Release 页面与校验表为准。
-- 发布标识为 **v1.0.6-hotfix2**；Android 清单的 `versionName=1.0.3`、`versionCode=1` 沿用上游以保持覆盖安装。正式发布页：<https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.0.6-hotfix2>。
+## 最终产物
 
-## 安装与数据
+- APK：`HK-Dual-Souls-CN-DualScreen-v1.2.0.apk`，**37,240,036 字节**，SHA-256 `0acec1c1ee7013d36723358f1a0d24db6d2daaba0bb4d2e746d35e26c2c7a16b`。
+- APK 内 `lib/arm64-v8a/libhkrpduo.so`：**3,024,256 字节**，SHA-256 `3a891173b595bb09fd15f8251f8451f0c96688de9bdade5a6fa28236b7717d6d`。
+- 相对已交付 v1.1.1 的 APK，41 项中只有 `libhkrpduo.so` 和签名的 `META-INF/MANIFEST.MF`、`.SF`、`.RSA` 改变；`classes.dex`、`libhkgpu.so`、`libil2cpp.so` 及其余资源逐字节相同。游戏本体未改，`libil2cpp.so` SHA-256 仍 `c3973e63648428edd4b2738dd8c56ba7ed3e01743d24c405454439e828ca65ae`。
+- ZIP 41 项，Python `testzip()` 无坏项；`zipalign -c -p 4` 退出 0；`apksigner verify` v2=true、v3=true；签名证书 SHA-256 `268c18cff9451df38e84ff3b708a62df0c607b0fbb8e6c8006d081c6f781dacd`，与旧版同签名，可覆盖安装。
+- 补丁源码 zip、`验证记录_v1.2.0.md`、`SHA256SUMS.txt`、预览图和具体设备端/逐项日志数值见交付目录。源代码快照不包含 APK 内原游戏二进制、OBB、密钥库、账号或本地调试输出。
 
-- 本补丁此前同签名版本可直接覆盖安装，无需卸载或清数据；升级前仍建议备份存档。
-- 上游官方原版与本补丁签名不同，不能直接覆盖；从官方原版切换可能需要卸载，会清除原应用数据。
-- 包名 `igawa6.dualsouls`；应用名保持 **HK: Dual Souls**。APK 本体约 37 MB，不包含需自行导入的约 1 GB 游戏数据。
+## 保留的既有功能
 
-## 来源与署名
+- **副屏内容**：v1.1.1 的地图可见内容拟合（泪水之城由 `ortho≈11.905` 收到 `≈7.293`，左侧地名/轮廓不再被裁）原样保留；本版平移在真实适配后的相机上叠加。v1.1.1 的护符标题/说明稳定锚点与费用圆点、v1.0.9 无控制提示物品排版、v1.0.8 `PRESS/HOLD/TAP` 与按键图标垂直居中、物品栏与已装备护符点击均保留。
+- **主屏**：v1.1.0/v1.1.1 的原生护符/物品栏/日志/地图归属保护继续保留，防止副屏排版修改误改主屏原件。
+- **启动器与 Mod**：v1.0.7 底部两枚仓库链接；v1.0.6-hotfix2 的存档恢复、对白与动态反射；v1.0.6 的译文持久化与点击修复；中文页签命中、齿轮稳定、滑页相机、启动器同步显示和教程接管均未改动。
+- 更早版本的说明与验证记录保留在仓库历史中；当前版本的改动数据、实机证据与自动测试见 [`验证记录_v1.2.0.md`](验证记录_v1.2.0.md)。
 
-- 上游项目：[igawa6/dualsouls](https://github.com/igawa6/dualsouls)，版本 v1.0.3。
-- 非官方汉化与双屏增强补丁，不表示上游作者、Team Cherry 或任何平台认可、维护或背书。
-- 上游源代码适用其 [MIT 许可证](LICENSE)；游戏本体与编译代码的版权归其权利人所有。
+## 安装与边界
+
+- 覆盖安装即可保留 `igawa6.dualsouls` 数据目录与存档，仍建议升级前备份。此包由本仓库以项目自签名发布，不是上游官方签名，也不代表 igawa6 或 Team Cherry 的认可。上游源代码适用 MIT；完整 APK 含原游戏编译库，版权归原权利人，本项目仅作为非官方爱好者补丁发布。
+- 真机验证范围是本机、当前分辨率与 4:3/fit/100% 设置、真菌荒地及泪水之城当前可见进度；未枚举所有区域/所有比例缩放档/所有触摸手势。边界数值随实时适配视野计算，日志里的坐标是验收记录，不是运行时硬编码。其他分辨率与手机型号未实测。
+- v1.1.1 记录中的 Mod 首次打开短暂仅 ASCII 的旧观察未被本版改动；本轮多次打开、滚动、中文显示正常。NPC 对话按此前用户要求不在本轮重复测试。

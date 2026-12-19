@@ -27,4 +27,55 @@ int hk_menu_target_from_bounds(const double bounds[6], const double cam[2],
 double hk_dialogue_shift_x(double rect_x, double measured_cx, double frame_x,
                            double bias, double min_shift, double max_shift);
 
+// Control-prompt layout.  The verb and the button glyph have independent
+// anchors; align their measured world-space vertical centres, then use the
+// lower of their real bottoms as the upper limit for the description text.
+int hk_ctrl_vertical_center_shift(double verb_min_y, double verb_max_y,
+                                  double glyph_min_y, double glyph_max_y,
+                                  double *shift_y);
+int hk_ctrl_desc_top_limit(double verb_bottom_y, double glyph_bottom_y,
+                           double gap, double *top_limit);
+
+// Inventory items without a control prompt also share Text Name / Text Desc.
+// Their title and description are measured from actual TMP glyph bounds.  A
+// description must start below the title, using the same live layout band as
+// the upstream control-prompt path (with its 0.2 world-unit minimum gap).
+// Returns the signed world-space Y shift to apply to the description; zero is
+// valid and means it is already placed correctly (idempotent re-measurement).
+int hk_detail_desc_shift_y(double title_min_y, double title_max_y,
+                           double desc_min_y, double desc_max_y,
+                           double band, double max_abs_shift, double *shift_y);
+
+// Bottom-screen charm details are displayed as a header (name + inline cost
+// pips) followed by a separate description Text.  Each box is
+// {min_x, min_y, max_x, max_y} in live world units, with +Y up.  Put the
+// measured title box at the stable title anchor and derive the description's
+// top from that title's *measured* height.  This deliberately does not trust
+// the description's raw pivot: upstream can compute it from a stale renderer
+// box.  Returns all four signed shifts, or zero if the bounds are unusable.
+int hk_charm_detail_shifts(const double title_box[4], const double desc_box[4],
+                           double anchor_left, double anchor_top,
+                           double height_ratio, double max_abs_shift,
+                           double *title_dx, double *title_dy,
+                           double *desc_dx, double *desc_dy);
+
+// Bottom-screen map pan.  content_half_w/h are the visible map's measured
+// world-space half extents; view_half_w/h are the live orthographic half
+// extents (width includes aspect).  The allowed centre displacement covers
+// any normal overflow of the map past the viewport plus an overscroll margin.
+// At the limit exactly `visible_fraction` of the smaller of map/viewport
+// remains visible.  visible_fraction is in [0,1]; 0.5 is the production value.
+// No area id, room, item or pixel coordinate participates.
+int hk_map_pan_limits(double content_half_w, double content_half_h,
+                      double view_half_w, double view_half_h,
+                      double visible_fraction,
+                      double *max_pan_x, double *max_pan_y);
+
+// Clamp a pan vector independently per axis.  Non-finite input or non-finite
+// / negative limits are rejected (returns 0 and leaves outputs untouched).
+// The operation is idempotent and maps a value onto [-limit,+limit].
+int hk_map_clamp_pan(double pan_x, double pan_y,
+                     double max_pan_x, double max_pan_y,
+                     double *out_x, double *out_y);
+
 #endif

@@ -1,4 +1,4 @@
-// HK: Dual Souls — 汉化双屏增强版 v1.0.6-hotfix2.
+// HK: Dual Souls — 汉化双屏增强版 v1.2.0.
 // Thin orchestrator: platform hooks, lifecycle and calls into focused modules.
 // Pinned to the official ARM64 1.0.3 binary.  No original game files are changed.
 #include <jni.h>
@@ -17,6 +17,8 @@
 #include "charm_item_fix.h"
 #include "menu_touch.h"
 #include "hud_tutorial_fix.h"
+#include "map_fit.h"
+#include "map_pan.h"
 #define TAG "DualSoulsRP"
 
 // Function-entry RVAs are for the pinned 1.0.3 binary.  Object fields are no
@@ -37,12 +39,15 @@
 #define RVA_CENTER_DIALOGUE   0x01B039E8ULL
 #define RVA_POLL_TOUCH        0x01B1AEECULL
 #define RVA_POLL_ITEM_TAP     0x01B1B7F8ULL
+#define RVA_MAP_FRAME_TICK    0x01AFC364ULL
+#define RVA_MAP_PINCH_TICK    0x01AFCA24ULL
 
 typedef enum {
   HOOK_LABEL, HOOK_BUTTON, HOOK_FONT, HOOK_BOOT, HOOK_START_GAME,
   HOOK_TMP_TEXT, HOOK_TWEAK_REFRESH, HOOK_HUD_LAYOUT, HOOK_APPLY_CAMERA,
   HOOK_TAB_SLIDE, HOOK_ANY_RENDERER, HOOK_EFFECTIVE_ALPHA,
-  HOOK_CENTER_DIALOGUE, HOOK_POLL_TOUCH, HOOK_POLL_ITEM_TAP
+  HOOK_CENTER_DIALOGUE, HOOK_POLL_TOUCH, HOOK_POLL_ITEM_TAP, HOOK_MAP_FRAME,
+  HOOK_MAP_PINCH
 } HookId;
 
 static GumInterceptor *g_interceptor;
@@ -51,6 +56,7 @@ static jclass g_settings_class;
 static int g_settings_hidden_logged, g_settings_shown;
 static int g_recovery_state;
 static void *g_hud_self, *g_poll_touch_self, *g_item_tap_self;
+static void *g_map_self, *g_map_frame_center;
 static void *g_dlg_diag_self;
 static float g_item_tap_nx, g_item_tap_ny;
 static float g_prev_camera_position[3];
@@ -155,7 +161,19 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
   (void)user_data;
   HookId id = (HookId)GPOINTER_TO_INT(GUM_IC_GET_FUNC_DATA(ic, gpointer));
   if (!ensure_runtime_layout()) return;
+  if (id == HOOK_MAP_PINCH) {
+    map_pan_before_pinch(gum_invocation_context_get_nth_argument(ic, 0));
+    return;
+  }
   if (id == HOOK_HUD_LAYOUT) g_hud_self = gum_invocation_context_get_nth_argument(ic, 0);
+  if (id == HOOK_MAP_FRAME) {
+    g_map_self = gum_invocation_context_get_nth_argument(ic, 0);
+    // Gum's leave callback does not reliably retain argument registers or the
+    // caller's stack address.  Capture the ref argument on entry while it is
+    // alive, and write through it on leave before the caller uses frameCenter.
+    g_map_frame_center = gum_invocation_context_get_nth_argument(ic, 1);
+    return;
+  }
   if (id == HOOK_POLL_TOUCH) g_poll_touch_self = gum_invocation_context_get_nth_argument(ic, 0);
   if (id == HOOK_POLL_ITEM_TAP) {
     g_item_tap_self = gum_invocation_context_get_nth_argument(ic, 0);
@@ -188,6 +206,7 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
     void *cam = self && hkf.attr_cam ? *(void **)((char *)self + hkf.attr_cam) : NULL;
     if (cam && transform_world_position(component_transform(cam), g_prev_camera_position))
       g_prev_camera_position_ok = 1;
+    map_pan_before_camera(self);
     return;
   }
   if (id == HOOK_TAB_SLIDE) {
@@ -228,6 +247,14 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
 static void on_leave(GumInvocationContext *ic, gpointer user_data) {
   (void)user_data;
   HookId id = (HookId)GPOINTER_TO_INT(GUM_IC_GET_FUNC_DATA(ic, gpointer));
+  if (id == HOOK_MAP_PINCH) {
+    map_pan_after_pinch(NULL);
+    return;
+  }
+  if (id == HOOK_APPLY_CAMERA) {
+    map_pan_after_camera(NULL);
+    return;
+  }
   if (id == HOOK_TMP_TEXT) {
     zh_l10n_reflow_tweak(gum_invocation_context_get_nth_argument(ic, 0));
     return;
@@ -246,6 +273,10 @@ static void on_leave(GumInvocationContext *ic, gpointer user_data) {
     if (g_poll_touch_self) charm_item_repair_details(g_poll_touch_self);
   } else if (id == HOOK_POLL_ITEM_TAP) {
     if (g_item_tap_self) charm_item_accept_equipped_tap(g_item_tap_self, g_item_tap_nx, g_item_tap_ny);
+  } else if (id == HOOK_MAP_FRAME) {
+    if (g_map_self) {
+      map_fit_after_frame_tick(g_map_self, g_map_frame_center);
+    }
   }
 }
 
@@ -266,6 +297,8 @@ static const char *hook_name(HookId id) {
     case HOOK_CENTER_DIALOGUE: return "CenterDialogue";
     case HOOK_POLL_TOUCH: return "PollTouch";
     case HOOK_POLL_ITEM_TAP: return "PollItemTap";
+    case HOOK_MAP_FRAME: return "MapFrameTick";
+    case HOOK_MAP_PINCH: return "MapPinchTick";
     default: return "unknown";
   }
 }
@@ -307,13 +340,15 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(base + RVA_CENTER_DIALOGUE, HOOK_CENTER_DIALOGUE, l);
   attach_hook(base + RVA_POLL_TOUCH, HOOK_POLL_TOUCH, l);
   attach_hook(base + RVA_POLL_ITEM_TAP, HOOK_POLL_ITEM_TAP, l);
+  attach_hook(base + RVA_MAP_FRAME_TICK, HOOK_MAP_FRAME, l);
+  attach_hook(base + RVA_MAP_PINCH_TICK, HOOK_MAP_PINCH, l);
   gum_interceptor_end_transaction(g_interceptor);
-  rp_log(TAG, "agent hooks committed (v1.0.6-hotfix2: dialogue allocator + lifecycle hardening)");
+  rp_log(TAG, "agent hooks committed (v1.2.0: zoom-independent bounded bottom-map pan)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-  rp_log(TAG, "libhkrpduo loaded (v1.0.6-hotfix2)");
+  rp_log(TAG, "libhkrpduo loaded (v1.2.0)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);
@@ -323,5 +358,6 @@ __attribute__((constructor)) static void early_init(void) {
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
   (void)reserved;
   g_vm = vm;
+  map_pan_set_vm(vm);
   return JNI_VERSION_1_6;
 }
