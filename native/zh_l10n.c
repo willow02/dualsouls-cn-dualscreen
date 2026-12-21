@@ -36,12 +36,15 @@ __thread int g_tweak_refresh_depth;
 static void *g_tweak_cached[N_TWEAK_TRANSLATIONS];
 static void *g_tweak_prefixed[N_TWEAK_TRANSLATIONS][2]; // "> " selected, "  " unselected
 static __thread int g_tweak_needs_reflow;
+// TMP_Text.set_text returns void.  On ARM64 its x0 argument is caller-saved and
+// no longer holds self at on_leave, so capture the target on entry/thread and
+// consume only this saved pointer after the managed setter has returned.
+static __thread void *g_tweak_reflow_self;
 typedef struct { char *key; void *managed; } DynamicTranslation;
 static DynamicTranslation g_dynamic[128];
 static size_t g_dynamic_count;
 static int g_font_state = 0; // 0 untried, 1 okay, -1 failed
-static void *g_seen_tmp_name, *g_seen_tmp_desc, *g_area_title_logged;
-void *g_area_title_tmp;
+static void *g_seen_tmp_name, *g_seen_tmp_desc;
 void ensure_cjk_font(void) {
   if (g_font_state != 0) return;
   g_font_state = -1;
@@ -272,47 +275,29 @@ int is_tweak_header(const char *utf8) {
   return 0;
 }
 
-// Observed on the RP Duo after the r3 font fix: the bottom-screen echo of the
-// room title reads "国王山" followed by a clipped sliver where "道" should be.
-// It is drawn by TMProOld.TMP_Text.  r4 only raised the character limit and
-// overflow mode; the user's r4 photo (including minimum zoom) proved that the
-// fourth glyph was still clipped.  The clone keeps a single-line rect sized
-// for about three Chinese glyphs, so r5 also disables automatic wrapping and
-// lays out the title at 68% of its original size.  This is deliberately done
-// before the original set_text so its normal layout/vertex update uses the
-// modified fields.  It affects only the room-title clone.
 // Text assignment callback adapter.  Returns a managed replacement or NULL.
 void *zh_l10n_replace_tmp(void *self, void *managed_str) {
+  // A new set_text call owns the pending-reflow slot until its on_leave runs.
+  g_tweak_needs_reflow = 0;
+  g_tweak_reflow_self = NULL;
   char *utf8 = managed_to_utf8(managed_str);
   if (!utf8) return NULL;
-  {
-    char *oname = diagnostic_object_name(self);
-    if (oname && strcmp(oname, "Text Name") == 0) g_seen_tmp_name = self;
-    if (oname && strcmp(oname, "Text Desc") == 0) g_seen_tmp_desc = self;
-    g_free(oname);
-  }
+  // Object-name diagnosis is relatively expensive: one managed call and one
+  // temporary UTF-8 allocation are enough for all of the checks below.
+  char *oname = diagnostic_object_name(self);
+  if (oname && strcmp(oname, "Text Name") == 0) g_seen_tmp_name = self;
+  if (oname && strcmp(oname, "Text Desc") == 0) g_seen_tmp_desc = self;
   int in_tweaks = g_tweak_refresh_depth > 0;
   if (!in_tweaks && utf8[0]) {
     static int logged_plain;
     if (logged_plain < 4) {
       ++logged_plain;
-      char *object_name = diagnostic_object_name(self);
-      rp_log(TAG, "TMP text: object=%s bytes=%d", object_name ? object_name : "?", (int)strlen(utf8));
-      g_free(object_name);
+      rp_log(TAG, "TMP text: object=%s bytes=%d", oname ? oname : "?", (int)strlen(utf8));
     }
   }
   void *zh = (in_tweaks || is_tweak_header(utf8)) ? tweak_translated_string(utf8) : NULL;
-  if (!in_tweaks) {
-    char *clone_name = diagnostic_object_name(self);
-    if (clone_name && strcmp(clone_name, "F_AreaName") == 0) {
-      g_area_title_tmp = self;
-      if (g_area_title_logged != self) {
-        g_area_title_logged = self;
-        rp_log(TAG, "area title registered for measured right-alignment: %p (%s)", self, utf8);
-      }
-    }
-    g_free(clone_name);
-  }
+  if (zh && g_tweak_needs_reflow) g_tweak_reflow_self = self;
+  g_free(oname);
   g_free(utf8);
   return zh;
 }
@@ -326,7 +311,11 @@ int zh_l10n_font_ready(void) { return g_font_state == 1; }
 // quads until its next explicit update.  Rebuild once after every translated
 // tweak assignment, then clear the per-call marker.  This covers labels, values,
 // detail title/body and the state action buttons alike.
-void zh_l10n_reflow_tweak(void *self) {
+void zh_l10n_reflow_tweak(void) {
+  // Consume the entry-time target exactly once.  Never recover TMP_Text self
+  // from a void method's argument registers in on_leave.
+  void *self = g_tweak_reflow_self;
+  g_tweak_reflow_self = NULL;
   if (!g_tweak_needs_reflow) return;
   g_tweak_needs_reflow = 0;
   if (!self) return;

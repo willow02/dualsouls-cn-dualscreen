@@ -1,4 +1,4 @@
-// HK: Dual Souls — 汉化双屏增强版 v1.2.0.
+// HK: Dual Souls — 汉化双屏增强版 v1.2.2.
 // Thin orchestrator: platform hooks, lifecycle and calls into focused modules.
 // Pinned to the official ARM64 1.0.3 binary.  No original game files are changed.
 #include <jni.h>
@@ -19,6 +19,7 @@
 #include "hud_tutorial_fix.h"
 #include "map_fit.h"
 #include "map_pan.h"
+#include "equipped_charms.h"
 #define TAG "DualSoulsRP"
 
 // Function-entry RVAs are for the pinned 1.0.3 binary.  Object fields are no
@@ -41,13 +42,16 @@
 #define RVA_POLL_ITEM_TAP     0x01B1B7F8ULL
 #define RVA_MAP_FRAME_TICK    0x01AFC364ULL
 #define RVA_MAP_PINCH_TICK    0x01AFCA24ULL
+#define RVA_BEC_BUILD_LIST    0x01C5CDDCULL
+#define RVA_BEC_NOTCHES       0x01C5D298ULL
+#define RVA_HKD_TICK          0x01B29A68ULL
 
 typedef enum {
   HOOK_LABEL, HOOK_BUTTON, HOOK_FONT, HOOK_BOOT, HOOK_START_GAME,
   HOOK_TMP_TEXT, HOOK_TWEAK_REFRESH, HOOK_HUD_LAYOUT, HOOK_APPLY_CAMERA,
   HOOK_TAB_SLIDE, HOOK_ANY_RENDERER, HOOK_EFFECTIVE_ALPHA,
   HOOK_CENTER_DIALOGUE, HOOK_POLL_TOUCH, HOOK_POLL_ITEM_TAP, HOOK_MAP_FRAME,
-  HOOK_MAP_PINCH
+  HOOK_MAP_PINCH, HOOK_BEC_BUILD, HOOK_BEC_NOTCHES, HOOK_HKD_TICK
 } HookId;
 
 static GumInterceptor *g_interceptor;
@@ -55,7 +59,7 @@ static JavaVM *g_vm;
 static jclass g_settings_class;
 static int g_settings_hidden_logged, g_settings_shown;
 static int g_recovery_state;
-static void *g_hud_self, *g_poll_touch_self, *g_item_tap_self;
+static void *g_hud_self, *g_poll_touch_self, *g_item_tap_self, *g_tick_self;
 static void *g_map_self, *g_map_frame_center;
 static void *g_dlg_diag_self;
 static float g_item_tap_nx, g_item_tap_ny;
@@ -161,8 +165,20 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
   (void)user_data;
   HookId id = (HookId)GPOINTER_TO_INT(GUM_IC_GET_FUNC_DATA(ic, gpointer));
   if (!ensure_runtime_layout()) return;
+  if (id == HOOK_HKD_TICK) {
+    g_tick_self = gum_invocation_context_get_nth_argument(ic, 0);
+    return;
+  }
   if (id == HOOK_MAP_PINCH) {
     map_pan_before_pinch(gum_invocation_context_get_nth_argument(ic, 0));
+    return;
+  }
+  if (id == HOOK_BEC_BUILD) {
+    equipped_charms_build_enter(gum_invocation_context_get_nth_argument(ic, 0));
+    return;
+  }
+  if (id == HOOK_BEC_NOTCHES) {
+    equipped_charms_update_notches_enter(gum_invocation_context_get_nth_argument(ic, 0));
     return;
   }
   if (id == HOOK_HUD_LAYOUT) g_hud_self = gum_invocation_context_get_nth_argument(ic, 0);
@@ -251,32 +267,58 @@ static void on_leave(GumInvocationContext *ic, gpointer user_data) {
     map_pan_after_pinch(NULL);
     return;
   }
+  if (id == HOOK_BEC_BUILD) {
+    equipped_charms_build_leave();
+    return;
+  }
+  if (id == HOOK_HKD_TICK) {
+    void *self = g_tick_self;
+    g_tick_self = NULL;
+    equipped_charms_observe(self);
+    return;
+  }
   if (id == HOOK_APPLY_CAMERA) {
     map_pan_after_camera(NULL);
     return;
   }
   if (id == HOOK_TMP_TEXT) {
-    zh_l10n_reflow_tweak(gum_invocation_context_get_nth_argument(ic, 0));
+    zh_l10n_reflow_tweak();
     return;
   }
   if (id == HOOK_TWEAK_REFRESH && g_tweak_refresh_depth > 0) { --g_tweak_refresh_depth; return; }
   if (id == HOOK_ANY_RENDERER) { hud_tutorial_any_renderer_leave(); return; }
   if (id == HOOK_EFFECTIVE_ALPHA) { hud_tutorial_alpha_leave(ic); return; }
-  if (id == HOOK_CENTER_DIALOGUE) { if (g_dlg_diag_self) dialogue_fix_on_center_leave(g_dlg_diag_self); return; }
+  if (id == HOOK_CENTER_DIALOGUE) {
+    void *self = g_dlg_diag_self;
+    g_dlg_diag_self = NULL;
+    if (self) dialogue_fix_on_center_leave(self);
+    return;
+  }
   if (id == HOOK_HUD_LAYOUT) {
-    if (!g_hud_self) return;
-    hud_tutorial_reanchor_gear(g_hud_self);
-    menu_touch_update(g_hud_self);
-    hud_tutorial_align_area_title();
-    charm_item_repair_details(g_hud_self);
+    void *self = g_hud_self;
+    g_hud_self = NULL;
+    if (!self) return;
+    hud_tutorial_reanchor_gear(self);
+    menu_touch_update(self);
+    hud_tutorial_align_area_title(self);
+    charm_item_repair_details(self);
   } else if (id == HOOK_POLL_TOUCH) {
-    if (g_poll_touch_self) charm_item_repair_details(g_poll_touch_self);
-  } else if (id == HOOK_POLL_ITEM_TAP) {
-    if (g_item_tap_self) charm_item_accept_equipped_tap(g_item_tap_self, g_item_tap_nx, g_item_tap_ny);
-  } else if (id == HOOK_MAP_FRAME) {
-    if (g_map_self) {
-      map_fit_after_frame_tick(g_map_self, g_map_frame_center);
+    void *self = g_poll_touch_self;
+    g_poll_touch_self = NULL;
+    if (self) {
+      equipped_charms_observe(self);
+      charm_item_repair_details(self);
     }
+  } else if (id == HOOK_POLL_ITEM_TAP) {
+    void *self = g_item_tap_self;
+    g_item_tap_self = NULL;
+    if (self) charm_item_accept_equipped_tap(self, g_item_tap_nx, g_item_tap_ny);
+  } else if (id == HOOK_MAP_FRAME) {
+    void *self = g_map_self;
+    void *frame_center = g_map_frame_center;
+    g_map_self = NULL;
+    g_map_frame_center = NULL;
+    if (self) map_fit_after_frame_tick(self, frame_center);
   }
 }
 
@@ -299,6 +341,9 @@ static const char *hook_name(HookId id) {
     case HOOK_POLL_ITEM_TAP: return "PollItemTap";
     case HOOK_MAP_FRAME: return "MapFrameTick";
     case HOOK_MAP_PINCH: return "MapPinchTick";
+    case HOOK_BEC_BUILD: return "BuildEquippedCharms.BuildCharmList";
+    case HOOK_BEC_NOTCHES: return "BuildEquippedCharms.UpdateNotches";
+    case HOOK_HKD_TICK: return "HKDualScreen.Tick";
     default: return "unknown";
   }
 }
@@ -342,13 +387,16 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(base + RVA_POLL_ITEM_TAP, HOOK_POLL_ITEM_TAP, l);
   attach_hook(base + RVA_MAP_FRAME_TICK, HOOK_MAP_FRAME, l);
   attach_hook(base + RVA_MAP_PINCH_TICK, HOOK_MAP_PINCH, l);
+  attach_hook(base + RVA_BEC_BUILD_LIST, HOOK_BEC_BUILD, l);
+  attach_hook(base + RVA_BEC_NOTCHES, HOOK_BEC_NOTCHES, l);
+  attach_hook(base + RVA_HKD_TICK, HOOK_HKD_TICK, l);
   gum_interceptor_end_transaction(g_interceptor);
-  rp_log(TAG, "agent hooks committed (v1.2.0: zoom-independent bounded bottom-map pan)");
+  rp_log(TAG, "agent hooks committed (v1.2.2: review hardening; equipped-row sync)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-  rp_log(TAG, "libhkrpduo loaded (v1.2.0)");
+  rp_log(TAG, "libhkrpduo loaded (v1.2.2)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);

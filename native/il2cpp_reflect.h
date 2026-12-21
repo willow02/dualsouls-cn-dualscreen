@@ -59,6 +59,9 @@ typedef struct {
       last_equip_stamp, equip_row_n;
   int dlg_rs, dlg_tmp, dlg_rt, dlg_name_clone, dlg_name_clone_tmps,
       prompt_cam, attr_cam, lore_dialogue_open, dlg_name_routed;
+  // Optional TMP layout metadata for dialogue wrapping detection.  Both
+  // offsets are reflected from the runtime; zero disables only that hint.
+  int tmp_text_info, tmp_line_count;
   int last_tap_seq, sel, sel_kind, sel_id, sel_other;
   int ctrl_my_glyph, ctrl_my_verb_t, ctrl_my_verb_tmp;
   int ctrl_td_t, ctrl_placed, ctrl_active;
@@ -76,6 +79,13 @@ typedef struct {
   int map_user_zoom, map_user_pan, drag_last_n, drag_last_valid;
   int pinch_last_dist, reset_anim_t, reset_start_zoom, reset_start_pan;
   int map_reset_r, layout_map_pinch, layout_tab_band;
+  // Runtime ownership and BuildEquippedCharms metadata for the main-screen
+  // bench refresh fix.  Never numeric guesses: each offset comes from hk_field.
+  int charm_clone_cache, inv_clone_cache;
+  int bec_equipped_charms, bec_gameobject_list, bec_instance_list, bec_pd,
+      bec_text_notches, bec_next_dot, bec_charms_folder, bec_gm,
+      bec_charm_slots, bec_charm_slots_filled, bec_equipped_amount,
+      bec_ui_items;
 } HkFieldOffsets;
 extern HkFieldOffsets hkf;
 
@@ -129,6 +139,7 @@ int transform_vec3_get(void *tr, const char *method_name, void **cache, float ou
 int tmp_preferred_width(void *text, float *out);
 int tmp_text_bounds(void *text, float out[6]);
 int tmp_text_tight_bounds(void *text, float out[6]);
+int tmp_text_line_count(void *text);
 void *new_managed_string(const char *utf8);
 
 #endif

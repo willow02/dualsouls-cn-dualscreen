@@ -35,8 +35,41 @@ static int g_base_pan_active;
 // final frame (resetAnimT reaches 1), do not put a tiny previous-frame
 // interpolation remainder back: that was the sticky-RESET bug.
 static int g_reset_anim_live, g_reset_just_completed;
+// Identity of the HKDualScreen that owns the transient state above.  A new
+// session/new instance must never inherit a held 1x pan or an in-flight glide.
+static void *g_pan_hkd;
+static int g_pan_session_logs;
 
 void map_pan_set_vm(JavaVM *vm) { g_map_vm = vm; }
+
+static void map_pan_reset_state(void) {
+  g_pinch_live = 0;
+  g_camera_live = 0;
+  g_pinch_self = NULL;
+  g_camera_self = NULL;
+  g_saved_zoom = 0.0f;
+  g_saved_pan_x = 0.0f;
+  g_saved_pan_y = 0.0f;
+  g_zoom_was_bridged = 0;
+  g_pan_is_suppressed = 0;
+  g_desired_pan_x = 0.0f;
+  g_desired_pan_y = 0.0f;
+  g_drag_at_base = 0;
+  g_last_tab = -1;
+  g_base_pan_active = 0;
+  g_reset_anim_live = 0;
+  g_reset_just_completed = 0;
+}
+
+static void map_pan_track_session(void *self) {
+  if (!self || self == g_pan_hkd) return;
+  if (g_pan_hkd && g_pan_session_logs < 8) {
+    ++g_pan_session_logs;
+    rp_log(TAG, "map pan: HKDualScreen session changed; reset transient state");
+  }
+  g_pan_hkd = self;
+  map_pan_reset_state();
+}
 
 static int map_touch_api(JNIEnv **out_env, int *attached) {
   *attached = 0;
@@ -139,7 +172,9 @@ void map_pan_before_pinch(void *self) {
   g_pinch_live = 0;
   g_zoom_was_bridged = g_pan_is_suppressed = 0;
   g_drag_at_base = 0;
-  if (!self || !map_fields_ready()) return;
+  if (!self) return;
+  map_pan_track_session(self);
+  if (!map_fields_ready()) return;
   if (*(int *)((char *)self + hkf.tab) != 0) return;
   float *zoom = map_zoom(self);
   float *pan = map_pan(self);
@@ -255,7 +290,9 @@ static void map_reset_on_leave(void *self) {
 
 void map_pan_before_camera(void *self) {
   g_camera_live = 0;
-  if (!self || !map_fields_ready()) return;
+  if (!self) return;
+  map_pan_track_session(self);
+  if (!map_fields_ready()) return;
   const int current_tab = *(int *)((char *)self + hkf.tab);
   if (current_tab != g_last_tab) {
     if (current_tab != 0 && g_last_tab == 0) map_reset_on_leave(self);
@@ -275,13 +312,22 @@ void map_pan_before_camera(void *self) {
 
 void map_pan_after_camera(void *self) {
   if (!self) self = g_camera_self;
+  if (!self) return;
+  map_pan_track_session(self);
   if (!g_camera_live) return;
   g_camera_live = 0;
-  if (!self || self != g_camera_self || !map_fields_ready()) return;
+  if (self != g_camera_self || !map_fields_ready()) return;
   if (*(int *)((char *)self + hkf.tab) != 0) return;
   void *camera = *(void **)((char *)self + hkf.attr_cam);
   float *pan = map_pan(self);
   const float old_x = pan[0], old_y = pan[1];
+  // A same-tab area change may call the game's own ResetMapView without
+  // recreating HKDualScreen.  Once both live pan values and our saved target
+  // are zero on a non-drag frame, no 1x gesture remains to bridge.
+  if (!g_drag_at_base && old_x == 0.0f && old_y == 0.0f &&
+      g_desired_pan_x == 0.0f && g_desired_pan_y == 0.0f) {
+    g_base_pan_active = 0;
+  }
   if (g_reset_just_completed) {
     g_reset_just_completed = 0;
     return;

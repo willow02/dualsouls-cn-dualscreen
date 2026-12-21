@@ -30,6 +30,7 @@ static int tmp_tight_world_bounds(void *text, void *tr, float mn[3], float mx[3]
 static void *g_cfix_tn, *g_cfix_dt, *g_cfix_pips;
 static int g_cfix_pip_charm, g_cfix_pip_count;
 static float g_cfix_pip_targets[8][3];
+static int g_cfix_pip_valid[8];
 static int g_cfix_valid;
 static float g_cfix_name_left, g_cfix_name_top;
 static float g_cfix_shift_x, g_cfix_shift_y;
@@ -119,10 +120,12 @@ void charm_item_repair_details(void *self) {
               // that to every child's own world position as well.
               for (int i = 0; i < g_cfix_pip_count; ++i) {
                 memset(g_cfix_pip_targets[i], 0, sizeof(g_cfix_pip_targets[i]));
+                g_cfix_pip_valid[i] = 0;
                 void *pt = transform_get_child(pips, i);
                 if (pt && transform_world_position(pt, g_cfix_pip_targets[i])) {
                   g_cfix_pip_targets[i][0] += g_cfix_shift_x;
                   g_cfix_pip_targets[i][1] += g_cfix_shift_y;
+                  g_cfix_pip_valid[i] = 1;
                 }
               }
               g_cfix_pip_charm = charm_id;
@@ -134,7 +137,7 @@ void charm_item_repair_details(void *self) {
             // position from the first, correctly-laid-out frame of this charm.
             for (int i = 0; i < g_cfix_pip_count; ++i) {
               void *pt = transform_get_child(pips, i);
-              if (pt && g_cfix_pip_targets[i][0] != 0.0f)
+              if (pt && g_cfix_pip_valid[i])
                 transform_set_world_position(pt, g_cfix_pip_targets[i]);
             }
           }
@@ -145,8 +148,12 @@ void charm_item_repair_details(void *self) {
   }
   g_cfix_valid = 0;
   g_cfix_tn = g_cfix_dt = NULL;
+  g_cfix_pips = NULL;
   g_cfix_pip_charm = -1;
   g_cfix_pip_count = 0;
+  memset(g_cfix_pip_base, 0, sizeof(g_cfix_pip_base));
+  memset(g_cfix_pip_targets, 0, sizeof(g_cfix_pip_targets));
+  memset(g_cfix_pip_valid, 0, sizeof(g_cfix_pip_valid));
 
   // Items without a prompt never populate the upstream ctrlT* measurements.
   // Its Renderer.bounds fallback therefore leaves the cloned description at

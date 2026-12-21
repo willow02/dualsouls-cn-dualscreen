@@ -12,7 +12,11 @@
 #define TAG "DualSoulsRP"
 static void *g_dlg_name_seen_clone;
 static int g_dlg_name_phase, g_dlg_name_stable, g_dlg_name_prev_valid, g_dlg_name_gate_logs;
-static float g_dlg_name_prev_screen[2], g_dlg_name_prev_scale;
+// Final-speaker-name placement is compared in normalized bottom-screen space.
+// 0.0001 of either axis is about 0.13 horizontal or 0.10 vertical reference
+// pixels at 1280x960.
+static float g_dlg_name_prev_norm[2], g_dlg_name_prev_scale;
+static const float DIALOGUE_NAME_STABLE_NORM = 0.0001f;
 static int g_dlg_frame_active, g_dlg_text_phase, g_dlg_text_hold_calls, g_dlg_text_logs;
 static void *g_dlg_text_object;
 
@@ -108,8 +112,7 @@ static void stabilize_dialogue_frame(void *self) {
       tight_cx = tight[0];
       tight_width = tight[3] * 2.0f;
     }
-    void *tinfo = *(void **)((char *)tmp + 0x2D0);
-    int line_count = tinfo ? *(int *)((char *)tinfo + 0x2C) : 0;
+    int line_count = tmp_text_line_count(tmp);
     wrapped = line_count > 1 && tight_width > 0.5f;
   }
 
@@ -230,20 +233,30 @@ void dialogue_fix_on_center_leave(void *self) {
     int gs = camera_orthographic_size(cam, &s) && camera_aspect(cam, &asp) && asp > 0.01f;
     int gcamp = transform_world_position(component_transform(cam), camp);
     if (gl && gcp && gs && gcamp && s > 0.01f) {
-      float sx = (cp[0] - camp[0]) / (s * asp) * 640.0f + 640.0f;
-      float sy = (camp[1] + s - cp[1]) / (2.0f * s) * 960.0f;
-      if (g_dlg_name_prev_valid &&
-          fabsf(sx - g_dlg_name_prev_screen[0]) < 0.12f &&
-          fabsf(sy - g_dlg_name_prev_screen[1]) < 0.12f &&
-          fabsf(cl[0] - g_dlg_name_prev_scale) < 0.0001f) {
-        ++g_dlg_name_stable;
+      float nx = 0.0f, ny = 0.0f;
+      double ndx = 0.0, ndy = 0.0;
+      if (hk_world_to_norm((double)cp[0], (double)cp[1],
+                           (double)camp[0], (double)camp[1],
+                           (double)s * (double)asp, (double)s,
+                           &ndx, &ndy)) {
+        nx = (float)ndx;
+        ny = (float)ndy;
+        if (g_dlg_name_prev_valid &&
+            fabsf(nx - g_dlg_name_prev_norm[0]) < DIALOGUE_NAME_STABLE_NORM &&
+            fabsf(ny - g_dlg_name_prev_norm[1]) < DIALOGUE_NAME_STABLE_NORM &&
+            fabsf(cl[0] - g_dlg_name_prev_scale) < 0.0001f) {
+          ++g_dlg_name_stable;
+        } else {
+          g_dlg_name_stable = 0;
+        }
+        g_dlg_name_prev_norm[0] = nx;
+        g_dlg_name_prev_norm[1] = ny;
+        g_dlg_name_prev_scale = cl[0];
+        g_dlg_name_prev_valid = 1;
       } else {
         g_dlg_name_stable = 0;
+        g_dlg_name_prev_valid = 0;
       }
-      g_dlg_name_prev_screen[0] = sx;
-      g_dlg_name_prev_screen[1] = sy;
-      g_dlg_name_prev_scale = cl[0];
-      g_dlg_name_prev_valid = 1;
       if (g_dlg_name_stable >= 2) {
         g_dlg_name_phase = 2;
         // Restore the text alpha in the release frame. Renderers and their
@@ -259,7 +272,7 @@ void dialogue_fix_on_center_leave(void *self) {
         }
         if (g_dlg_name_gate_logs < 12) {
           ++g_dlg_name_gate_logs;
-          rp_log(TAG, "speaker name gate: revealed at settled top-left screen=(%.1f,%.1f) scale=%.4f", sx, sy, cl[0]);
+          rp_log(TAG, "speaker name gate: revealed at settled top-left screenNorm=(%.4f,%.4f) scale=%.4f", nx, ny, cl[0]);
         }
         return;
       }

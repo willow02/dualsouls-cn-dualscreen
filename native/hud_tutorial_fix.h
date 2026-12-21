@@ -10,5 +10,5 @@ void hud_tutorial_alpha_leave(GumInvocationContext *ic);
 
 // Companion HUD repairs (run after PositionHudStrip returns).
 void hud_tutorial_reanchor_gear(void *self);
-void hud_tutorial_align_area_title(void);
+void hud_tutorial_align_area_title(void *self);
 #endif

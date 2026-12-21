@@ -5,7 +5,6 @@
 #include <string.h>
 #include "rp_log.h"
 #include "il2cpp_reflect.h"
-#include "zh_l10n.h"
 #include "hud_tutorial_fix.h"
 #define TAG "DualSoulsRP"
 
@@ -75,8 +74,15 @@ void hud_tutorial_reanchor_gear(void *self) {
   }
 }
 
-void hud_tutorial_align_area_title(void) {
-  if (!g_area_title_tmp) return;
+void hud_tutorial_align_area_title(void *self) {
+  if (!self || !hkf.area_name_tmp || !hkf.area_name_t) return;
+  // Both objects belong to the HKDualScreen instance supplied by this
+  // invocation.  Do not cache a TMP_Text across scene/session teardown.
+  void *title = *(void **)((char *)self + hkf.area_name_tmp);
+  void *tr = *(void **)((char *)self + hkf.area_name_t);
+  if (!title) return;
+  if (!tr) tr = component_transform(title);
+  if (!tr) return;
   static void *bounds_fn, *scale_fn, *pos_fn, *setpos_fn;
   if (!bounds_fn) {
     void *temps = find_class("TMProOld", "TMP_Text");
@@ -88,12 +94,9 @@ void hud_tutorial_align_area_title(void) {
       setpos_fn = A.class_get_method(trans, "set_localPosition", 1);
     }
   }
-  // m_transform is a UnityEngine.TextMeshPro internal layout member, not a
-  // HKDualScreen field.  It is the pinned TMProOld transform accessor target.
-  void *tr = *(void **)((char *)g_area_title_tmp + 0x2E0);
-  if (!tr || !bounds_fn || !scale_fn || !pos_fn || !setpos_fn) return;
+  if (!bounds_fn || !scale_fn || !pos_fn || !setpos_fn) return;
   void *exc = NULL;
-  void *bv = A.runtime_invoke(bounds_fn, g_area_title_tmp, NULL, &exc);
+  void *bv = A.runtime_invoke(bounds_fn, title, NULL, &exc);
   if (exc || !bv) return;
   float b[6]; memcpy(b, (char *)bv + 16, sizeof(b));
   exc = NULL;

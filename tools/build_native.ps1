@@ -21,7 +21,7 @@ $sources = @(
     'hkrpduo.c', 'save_recovery.c',
     'il2cpp_reflect.c', 'zh_l10n.c',
     'dialogue_fix.c', 'charm_item_fix.c',
-    'menu_touch.c', 'hud_tutorial_fix.c', 'map_pan.c',
+    'menu_touch.c', 'hud_tutorial_fix.c', 'map_fit.c', 'map_pan.c', 'equipped_charms.c',
     'portable\hk_logic.c'
 ) | ForEach-Object { Join-Path $native $_ }
 

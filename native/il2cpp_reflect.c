@@ -40,6 +40,10 @@ char *managed_to_utf8(void *str) {
   if (!str) return NULL;
   // Il2CppString: object(16), int32 length, UTF-16 code units.
   const uint32_t len = *(const uint32_t *)((const char *)str + 16);
+  // A managed string can arrive through late-bound reflection.  Reject an
+  // implausible length before handing it to GLib, which would otherwise trust
+  // it and read far past the object.
+  if (len > 0x100000u) return NULL;
   const gunichar2 *chars = (const gunichar2 *)((const char *)str + 20);
   return g_utf16_to_utf8(chars, (glong)len, NULL, NULL, NULL);
 }
@@ -301,6 +305,17 @@ int tmp_text_tight_bounds(void *text, float out[6]) {
   return 1;
 }
 
+// Read the reflected layout line count without baking in TMP's private field
+// offsets.  If either optional field was not resolved, callers get the same
+// neutral zero-line fallback as an uninitialized TMP_TextInfo.
+int tmp_text_line_count(void *text) {
+  if (!text || !hkf.tmp_text_info || !hkf.tmp_line_count) return 0;
+  void *info = *(void **)((char *)text + hkf.tmp_text_info);
+  if (!info) return 0;
+  int lines = *(int *)((char *)info + hkf.tmp_line_count);
+  return lines > 0 && lines < 100000 ? lines : 0;
+}
+
 void *new_managed_string(const char *utf8) {
   if (!A.string_new || !utf8) return NULL;
   return A.string_new(utf8);
@@ -405,6 +420,14 @@ int hk_reflect_resolve(void) {
   HF(hkf.dlg_name_clone_tmps, "dlgNameCloneTmps"); HF(hkf.prompt_cam, "promptCam");
   HF(hkf.attr_cam, "attrCam"); HF(hkf.lore_dialogue_open, "loreDialogueOpen");
   HF(hkf.dlg_name_routed, "dlgNameRouted"); HF(hkf.last_tap_seq, "lastTapSeq");
+  // Optional TMP layout metadata: m_textInfo on TMP_Text and lineCount on
+  // TMP_TextInfo.  A missing/different layout safely leaves both at zero.
+  void *tmp_text_class = find_class("TMProOld", "TMP_Text");
+  void *tmp_info_class = find_class("TMProOld", "TMP_TextInfo");
+  if (tmp_text_class && tmp_info_class) {
+    hkf.tmp_text_info = hk_field(tmp_text_class, "m_textInfo");
+    hkf.tmp_line_count = hk_field(tmp_info_class, "lineCount");
+  }
   HF(hkf.sel, "sel");
   // `sel` is an inline value type.  Resolve its named members from its own
   // metadata and add the base offset once, so callers can still index self.
@@ -480,6 +503,27 @@ int hk_reflect_resolve(void) {
       hkf.fit_valid = valid_rel ? hkf.fit + (valid_rel >= value_header ? valid_rel - value_header : valid_rel) : 0;
     }
   }
+  hkf.charm_clone_cache = hk_field(hkd, "charmCloneCache");
+  hkf.inv_clone_cache = hk_field(hkd, "invCloneCache");
+  void *bec = find_class("", "BuildEquippedCharms");
+  if (bec) {
+    hkf.bec_equipped_charms = hk_field(bec, "equippedCharms");
+    hkf.bec_gameobject_list = hk_field(bec, "gameObjectList");
+    hkf.bec_instance_list = hk_field(bec, "instanceList");
+    hkf.bec_pd = hk_field(bec, "pd");
+    hkf.bec_text_notches = hk_field(bec, "textNotches");
+    hkf.bec_next_dot = hk_field(bec, "nextDot");
+    hkf.bec_charms_folder = hk_field(bec, "charmsFolder");
+    hkf.bec_gm = hk_field(bec, "gm");
+    hkf.bec_charm_slots = hk_field(bec, "charmSlots");
+    hkf.bec_charm_slots_filled = hk_field(bec, "charmSlotsFilled");
+    hkf.bec_equipped_amount = hk_field(bec, "equippedAmount");
+    hkf.bec_ui_items = hk_field(bec, "uiItems");
+  }
+  rp_log(TAG, "reflection: equipped row metadata class=%p caches=%d/%d lists=%d/%d/%d counters=%d/%d/%d",
+         bec, hkf.charm_clone_cache, hkf.inv_clone_cache,
+         hkf.bec_equipped_charms, hkf.bec_gameobject_list, hkf.bec_instance_list,
+         hkf.bec_charm_slots, hkf.bec_charm_slots_filled, hkf.bec_equipped_amount);
   rp_log(TAG, "reflection: optional map/fit metadata clone=%d area=%d fit=%d/%d/%d/%d",
          hkf.map_clone, hkf.map_fit_is_area, hkf.fit, hkf.fit_center,
          hkf.fit_ortho, hkf.fit_valid);
@@ -489,5 +533,7 @@ int hk_reflect_resolve(void) {
          hkf.layout_tab_band, hkf.pinch_last_dist, hkf.reset_anim_t,
          hkf.reset_start_zoom, hkf.reset_start_pan);
   rp_log(TAG, "reflection: offsets %s (HKDualScreen, PlayerData, HKLayout)", ok ? "ready" : "incomplete");
+  rp_log(TAG, "reflection: dialogue TMP metadata textInfo=%d lineCount=%d",
+         hkf.tmp_text_info, hkf.tmp_line_count);
   return ok;
 }

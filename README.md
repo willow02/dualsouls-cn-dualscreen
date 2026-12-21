@@ -35,7 +35,23 @@
 
 ---
 
-## v1.2.0 版本亮点
+## v1.2.2 版本亮点（当前）
+
+- **两轮代码审查后的安全与生命周期加固（v1.2.2）**：
+  - TMP 文本赋值的返回路径不再读取已被覆盖的 ARM64 参数寄存器，而只消费进入时保存的线程局部 TMP 实例，并在使用后立即清空；文本替换只读取一次对象名。
+  - 区域标题右对齐直接使用当前 `HKDualScreen` 宿主与动态反射字段/Transform getter，移除固定的 `+0x2E0` 和对全局旧标题对象的悬挂引用。
+  - 已装备护符的同步器支持“全部卸下”零枚状态，并在重新读档/宿主重建时清空旧原件指针、暂存候选、签名与重试状态；调用兜底前再次核验原件归属与有效性。
+  - 对白排版改读反射解析的 `TMP_Text.m_textInfo` / `TMP_TextInfo.lineCount`（缺失或异常安全退回 0），人名位置稳定判定复用 `hk_world_to_norm` 的归一化坐标，不再手写 640/960 像素投影。
+  - 护符费用圆点使用独立有效标志，离开护符页同时清空容器指针与缓存；地图平移状态按当前 `HKDualScreen` 宿主区分，并在同页重置把实时/期望 pan 都归零且非拖动帧时清除旧手势桥。
+  - 动态托管字符串转换拒绝超过 `0x100000` 个 UTF-16 单元的可疑长度；`tools/build_native.ps1` 补齐 `map_fit.c`，避免脚本生成缺少地图适配模块的不可加载库。
+- **v1.2.2 验证与产物**：主机逻辑 **143 passed, 0 failed**、存档恢复 **20 passed, 0 failed**；最终 APK 37,240,036 字节，SHA-256 `2853454aaa0284f4f7c06d53a7092a4a3c144348dba33dfec058907a801dc164`；包内 `libhkrpduo.so` 3,032,168 字节，SHA-256 `88565e80bd158d5a7866b47c9af14fb446c274b11874cb2bb2da0bb0251e5b99`。最终包已同签名安装、冷启动并进入游戏，日志确认 v1.2.2 与新 TMP 元数据；副屏地图拖动/切页复位及护符页仅作冒烟，没有把 v1.2.1 的历史真机回归冒充成本版逐项复测，详见 `验证记录_v1.2.2.md`。
+
+## v1.2.1 版本亮点（历史）
+
+- **主屏原生护符装备行同步（v1.2.1）**：修复长椅主屏原生护符界面装/卸后，属性/凹槽生效而左上「已装备」图标行可能不刷新的问题。新增 `equipped_charms.c/.h`，每帧从 `HKDualScreen.Tick` 观察真实 `PlayerData.equippedCharms` 的完整数量/顺序签名，并核对主屏原件 `BuildEquippedCharms.instanceList` 当前真正显示的图标；原生刷新漏掉或显示仍旧时，只对运行期父链确认属于主屏的原件补调一次 `BuildCharmList`，绝不刷新副屏克隆件。不按护符名、ID、位置、凹槽数或进度写死；每个变化签名最多补一次，异常有界记录。故障注入验证连续触发 `#1/#2/#3` 后主屏图标行、凹槽、提示和进程均正常；最终包在正常路径无兜底日志，主屏装指南针/易碎贪婪/灵魂捕手等与底屏装备行同步见 `验证记录_v1.2.1.md`。
+- **v1.2.1 验证与产物**：同签名最终 APK 37,240,036 字节，SHA-256 `2401f77964ed8ece906aba6c9dd17f56ec4d09e613a60cdc8df80c6f85d0a5d6`；包内 `libhkrpduo.so` 3,030,080 字节，SHA-256 `52d77ef478ffda4d8cb33371808a852469933caa1cb28647efa608591442d764`。相对于 v1.2.0 只改变 native 库与签名成员，原游戏 `libil2cpp.so` 及 `classes.dex`、`libhkgpu.so` 均未改。纯几何逻辑 **143 passed, 0 failed**、存档恢复 20 项通过。由于干净环境下官方基线与候选的正常路径均即时刷新，v1.2.1 验证时未能稳定自然复现用户的偶发状态；修复采用独立显示校对与受控兜底，并保留这一验证边界。
+
+## v1.2.0 版本亮点（历史，v1.2.2 保留）
 
 - **副屏地图 1× 可单指拖动（v1.2.0）**：新增 `map_pan.c/.h`，在不改原游戏输入和 DDraw 的前提下，于原 `MapPinchTick` 调用期间临时通过缩放门控并立即恢复真实 zoom；`ApplyCompanionCamera` 后回写动态夹取过的 `mapUserPan` 与相机 x/y。实测 1× 松手后保持新位置，`RESET` 出现并正常回中；缩放后平移仍沿用同一状态机。
 - **动态边界与无残留复位（v1.2.0）**：从 `TryMapBounds` 的实时适配 ortho 和当前相机正交尺寸/宽高比计算内容、视口半宽高；纯函数 `hk_map_pan_limits` / `hk_map_clamp_pan` 每轴夹取并保留至少 `visible_fraction=0.50` 的小者范围。到极限后还有地图在屏内、不会整幅拖飞；没有区域名/像素常量。用 `resetAnimT`、`resetStartZoom`、`resetStartPan` 等实时字段配合 `g_base_pan_active`、`g_reset_anim_live`、`g_reset_just_completed`，1× 与放大态 RESET 到头后都不残留微小 pan。Mod/底栏/RESET 起手拖动不带动地图；切页自动回到纯初始适配。
@@ -48,7 +64,7 @@
 - **物品栏控制提示居中**：以反射取得的 TMP 紧致渲染边界测量 `PRESS` / `HOLD` / `TAP` 文字，以对应按键图标的 Sprite Renderer 边界测量 X / RT / LB / B；纯几何计算两者的垂直中心差并逐帧校正，说明上界由两者的真实下边界减去安全间距得到。修复旧骨钉之后其他物品（如蛾翼披风、地图和羽毛笔、复仇之魂、聚集）未进入修复或文字与图标不居中的问题。移除物品类型限制，不写死任何坐标、分辨率或游戏进度。
 - **测试与模块**：几何计算放入平台无关 `native/portable/hk_logic.c/.h`；本版复用既有几何，只在原生调用侧加入归属门槛与 float 残差死区，仍使用 `il2cpp_reflect` 动态字段/方法解析，无新增散布偏移。主机逻辑测试 **93 项**与存档恢复测试 **20 项**全部通过。
 - **保留 v1.0.7 仓库入口**：主页底部继续提供原仓库与本版仓库的可点击链接，复用 `showLauncher` / `hideLauncher` 显示隐藏，真机已验证两枚链接分别跳转正确的 Chrome URL，进入游戏后隐藏。
-- 以上为本版正式包含的核心增强；v1.2.0 通过本仓库 [GitHub Release v1.2.0](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.2.0) 发布，历史版本的标签与 Release 继续保留。
+- 以上为 v1.2.0 起保留的核心增强；v1.2.1 在其上增加主屏护符装备行同步，v1.2.2 进一步完成两轮源码审查加固；历史版本与 Release 继续保留。
 
 ## v1.0.6-hotfix2 稳定基础与历史亮点
 
@@ -67,7 +83,7 @@
 
 ## 下载与安装
 
-当前正式版本为 [**v1.2.0 Release**](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.2.0)。Release 提供 APK、补丁源码包、发布说明、验证记录、四张实机预览及 `SHA256SUMS.txt`；[v1.0.6-hotfix2](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.0.6-hotfix2) 等历史版本继续保留。
+当前正式版本为 **v1.2.2**，已发布到 [GitHub Release v1.2.2](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.2.2)，提供 APK、补丁源码包、发布说明、验证记录、最终包真机冒烟预览及 `SHA256SUMS.txt`。仓库源码与 Release 资产均由同一 v1.2.2 快照生成；历史版本和 Release 继续保留。
 
 - **安装包体积**：约 37 MB（仅含补丁与启动器，**不包含**需自行合法导入的约 1 GB 游戏数据）。
 - **包名与覆盖规则**（包名保持 `igawa6.dualsouls`）：
