@@ -1,4 +1,4 @@
-// HK: Dual Souls — 汉化双屏增强版 v1.2.2.
+// HK: Dual Souls — 汉化双屏增强版 v1.2.3.
 // Thin orchestrator: platform hooks, lifecycle and calls into focused modules.
 // Pinned to the official ARM64 1.0.3 binary.  No original game files are changed.
 #include <jni.h>
@@ -391,12 +391,12 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(base + RVA_BEC_NOTCHES, HOOK_BEC_NOTCHES, l);
   attach_hook(base + RVA_HKD_TICK, HOOK_HKD_TICK, l);
   gum_interceptor_end_transaction(g_interceptor);
-  rp_log(TAG, "agent hooks committed (v1.2.2: review hardening; equipped-row sync)");
+  rp_log(TAG, "agent hooks committed (v1.2.3: equipped-row refresh and map cluster fit)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-  rp_log(TAG, "libhkrpduo loaded (v1.2.2)");
+  rp_log(TAG, "libhkrpduo loaded (v1.2.3)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);
