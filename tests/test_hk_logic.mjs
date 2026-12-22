@@ -322,5 +322,73 @@ const menu = (b, c, halfW, halfH, lo, hi) =>
   check(w.hk_map_clamp_pan(0, 0, 1, 1, 0, outY) === 0, 'null clamp output rejected');
 }
 
+// GameMap mirror policy: copy only usable, settled live room geometry; the
+// destructive original LevelReady fallback is allowed only without live data.
+{
+  const roomAt = (offset, values) => {
+    for (let i = 0; i < 11; i++) mem.setFloat64(offset + i * 8, values[i], true);
+    return offset;
+  };
+  const usable = (offset) => w.hk_map_room_values_usable(offset);
+  const action = (clone, live, refs, scene, door, badScene, settled, liveOk, cloneOk) =>
+    w.hk_map_room_sync_action(clone, live, refs, scene, door, badScene,
+      settled, liveOk, cloneOk);
+  const normal = [0, 0, 240, 85, 0, 0, 0, 0, 0, 0, 0];
+  const cliffs = [0, 82, 240, 160, 0, 0, 0, 0, 0, 0, 0];
+  const c = roomAt(40000, normal), l = roomAt(40200, cliffs);
+  check(usable(c) === 1 && usable(l) === 1, 'normal and manual-offset rooms are usable');
+  check(action(c, l, 0, 0, 0, 0, 1, 1, 1) === 1, 'non-trivial origin/size change requests live mirror');
+  check(action(l, l, 0, 0, 0, 0, 1, 1, 1) === 0, 'identical settled mirror is left alone');
+  check(action(l, l, 1, 0, 0, 0, 1, 1, 1) === 1, 'changed live managed refs request one live mirror');
+  check(action(l, l, 0, 1, 0, 0, 1, 1, 1) === 1, 'changed current scene requests one live mirror');
+  check(action(l, l, 0, 0, 1, 0, 1, 1, 1) === 1, 'changed door state requests live mirror');
+  check(action(l, l, 0, 0, 0, 1, 1, 1, 1) === 1, 'clone scene outside its subtree requests live mirror');
+  check(action(l, l, 0, 0, 0, 0, 0, 1, 1) === 0, 'unsettled frame never touches mirror');
+  check(action(l, l, 1, 1, 1, 1, 0, 1, 1) === 0, 'transition flags cannot bypass the settled guard');
+  check(action(l, l, 0, 0, 0, 0, 1, 1, 1) === 0, 'steady-state sync stays silent (zero per-frame work)');
+  check(action(c, c, 0, 0, 0, 0, 1, 1, 1) === 0, 'stable normal room is not rebuilt every frame');
+
+  const room = [12, 7, 100, 80, 0, 41, 23, 3, -4, 90, 70];
+  const roomClone = room.slice();
+  const base = roomAt(40000, roomClone), live = roomAt(40200, room);
+  for (const [index, value, label] of [
+    [0, 12.5, 'origin X'], [1, 7.5, 'origin Y'], [2, 101, 'scene width'],
+    [3, 81, 'scene height'], [4, 1, 'inRoom'], [5, 42, 'door X'], [6, 24, 'door Y'],
+    [7, 4, 'door origin X'], [8, -3, 'door origin Y'], [9, 91, 'door width'],
+    [10, 71, 'door height']]) {
+    roomClone[index] = value;
+    roomAt(base, roomClone);
+    check(action(base, live, 0, 0, 0, 0, 1, 1, 1) === 1, `${label} change is detected`);
+    roomClone[index] = room[index];
+  }
+  roomAt(base, roomClone);
+  // A cloned position is a PositionCompass output. Different stale values
+  // immediately beyond the 11 inputs must neither be read nor trigger a sync.
+  mem.setFloat64(base + 11 * 8, 999, true);
+  mem.setFloat64(live + 11 * 8, -999, true);
+  check(action(base, live, 0, 0, 0, 0, 1, 1, 1) === 0,
+    'computed scene position is not an input to sync');
+  check(action(base, live, 0, 1, 0, 0, 1, 1, 1) === 1,
+    'scene change still positions once even when computed positions differ');
+  const next = action(base, live, 0, 0, 0, 0, 1, 1, 1);
+  check(next === 0, 'no repeated sync/flags after a scene-change request');
+  check(usable(roomAt(40400, [0, 0, 0, 85, 0, 0, 0, 0, 0, 0, 0])) === 0,
+    'zero width is unusable');
+  check(usable(roomAt(40400, [0, 0, 240, -85, 0, 0, 0, 0, 0, 0, 0])) === 0,
+    'negative height is unusable');
+  check(usable(roomAt(40400, [0, 0, NaN, 85, 0, 0, 0, 0, 0, 0, 0])) === 0,
+    'non-finite dimensions are unusable');
+  check(usable(roomAt(40400, [0, 0, 240, 85, 2, 0, 0, 0, 0, 0, 0])) === 0,
+    'invalid in-room flag is unusable');
+  check(usable(roomAt(40400, [0, 0, 240, 85, 1, 1, 2, 0, 0, 0, 85])) === 0,
+    'incomplete door rectangle is unusable');
+  check(action(c, l, 0, 0, 0, 0, 1, 0, 1) === 2, 'no live geometry requests original fallback only');
+  check(action(c, l, 0, 0, 0, 0, 0, 0, 0) === 0, 'no fallback while load is unsettled');
+  check(action(l, l, 0, 0, 0, 0, 1, 0, 1) === 2, 'invalid live source never requests mirror copy');
+  check(action(c, l, 0, 0, 0, 0, 1, 1, 0) === 1, 'invalid clone is rebuilt from a usable live map');
+  check(w.hk_map_room_values_usable(0) === 0, 'null room state rejected');
+  check(w.hk_map_room_sync_action(0, l, 0, 0, 0, 0, 1, 1, 1) === 0, 'null clone state rejected');
+}
+
 console.log(`RESULT: ${passed} passed, ${failed} failed`);
 process.exitCode = failed === 0 ? 0 : 1;

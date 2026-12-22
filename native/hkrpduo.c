@@ -1,4 +1,4 @@
-// HK: Dual Souls — 汉化双屏增强版 v1.2.3.
+// HK: Dual Souls — 汉化双屏增强版 v1.2.4.
 // Thin orchestrator: platform hooks, lifecycle and calls into focused modules.
 // Pinned to the official ARM64 1.0.3 binary.  No original game files are changed.
 #include <jni.h>
@@ -45,6 +45,7 @@
 #define RVA_BEC_BUILD_LIST    0x01C5CDDCULL
 #define RVA_BEC_NOTCHES       0x01C5D298ULL
 #define RVA_HKD_TICK          0x01B29A68ULL
+#define RVA_GAME_MAP_LEVEL_READY 0x01C6481CULL
 
 typedef enum {
   HOOK_LABEL, HOOK_BUTTON, HOOK_FONT, HOOK_BOOT, HOOK_START_GAME,
@@ -145,6 +146,16 @@ static void project_setup_once(void) {
 }
 
 static int g_reflect_state;
+static int g_level_ready_hook_tried;
+
+// Metadata lookup and Gum replacement must run on the game's main callback
+// after IL2CPP is attached; doing either on the startup helper thread is not
+// safe while Unity is still initializing.
+static void ensure_level_ready_protection(void) {
+  if (g_level_ready_hook_tried || !g_interceptor || !g_lib_base) return;
+  g_level_ready_hook_tried = 1;
+  map_fit_install_level_ready_hook(g_interceptor, g_lib_base + RVA_GAME_MAP_LEVEL_READY);
+}
 
 // Metadata lookup needs the live Unity domain.  Resolve lazily on the first
 // game callback (main thread) rather than touching IL2CPP from our helper
@@ -165,6 +176,7 @@ static void on_enter(GumInvocationContext *ic, gpointer user_data) {
   (void)user_data;
   HookId id = (HookId)GPOINTER_TO_INT(GUM_IC_GET_FUNC_DATA(ic, gpointer));
   if (!ensure_runtime_layout()) return;
+  ensure_level_ready_protection();
   if (id == HOOK_HKD_TICK) {
     g_tick_self = gum_invocation_context_get_nth_argument(ic, 0);
     return;
@@ -391,12 +403,12 @@ static gpointer init_thread(gpointer unused) {
   attach_hook(base + RVA_BEC_NOTCHES, HOOK_BEC_NOTCHES, l);
   attach_hook(base + RVA_HKD_TICK, HOOK_HKD_TICK, l);
   gum_interceptor_end_transaction(g_interceptor);
-  rp_log(TAG, "agent hooks committed (v1.2.3: equipped-row refresh and map cluster fit)");
+  rp_log(TAG, "agent hooks committed (v1.2.4: map compass sync and native review optimizations)");
   return NULL;
 }
 
 __attribute__((constructor)) static void early_init(void) {
-  rp_log(TAG, "libhkrpduo loaded (v1.2.3)");
+  rp_log(TAG, "libhkrpduo loaded (v1.2.4)");
   gum_init_embedded();
   pthread_t thread;
   if (pthread_create(&thread, NULL, init_thread, NULL) == 0) pthread_detach(thread);

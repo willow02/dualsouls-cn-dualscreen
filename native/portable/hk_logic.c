@@ -191,3 +191,38 @@ int hk_map_clamp_pan(double pan_x, double pan_y,
   *out_y = y;
   return 1;
 }
+
+int hk_map_room_values_usable(const double values[HK_MAP_ROOM_VALUE_COUNT]) {
+  if (!values) return 0;
+  for (int i = 0; i < HK_MAP_ROOM_VALUE_COUNT; ++i) if (!finite_d(values[i])) return 0;
+  if (!(values[2] > 0.01) || !(values[3] > 0.01)) return 0;
+  if (!(values[4] == 0.0 || values[4] == 1.0)) return 0;
+  // Door geometry is ignored by the normal overworld position path.  If a
+  // caller supplies it, require a complete positive rectangle rather than
+  // copying half a room across the clone.
+  const int has_door = values[5] != 0.0 || values[6] != 0.0 ||
+                       values[7] != 0.0 || values[8] != 0.0 ||
+                       values[9] != 0.0 || values[10] != 0.0;
+  if (has_door && (!(values[9] > 0.01) || !(values[10] > 0.01))) return 0;
+  return 1;
+}
+
+static int map_room_values_differ(const double a[HK_MAP_ROOM_VALUE_COUNT],
+                                  const double b[HK_MAP_ROOM_VALUE_COUNT]) {
+  for (int i = 0; i < HK_MAP_ROOM_VALUE_COUNT; ++i) if (a[i] != b[i]) return 1;
+  return 0;
+}
+
+int hk_map_room_sync_action(const double clone[HK_MAP_ROOM_VALUE_COUNT],
+                            const double live[HK_MAP_ROOM_VALUE_COUNT],
+                            int refs_changed, int scene_changed, int door_changed,
+                            int bad_clone_scene,
+                            int settled, int live_usable, int clone_usable) {
+  if (!settled) return 0;
+  if (!live_usable) return HK_MAP_SYNC_FALLBACK;
+  if (!clone || !live) return 0;
+  if (refs_changed || scene_changed || door_changed || bad_clone_scene ||
+      !clone_usable ||
+      map_room_values_differ(clone, live)) return HK_MAP_SYNC_LIVE;
+  return 0;
+}

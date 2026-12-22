@@ -78,4 +78,25 @@ int hk_map_clamp_pan(double pan_x, double pan_y,
                      double max_pan_x, double max_pan_y,
                      double *out_x, double *out_y);
 
+// GameMap room/compass mirroring.  A map is only usable once both tilemap
+// dimensions are finite and positive.  The 11 values are the input geometry
+// and room state only: origin x/y, width/height, in-room flag (0/1), door x/y,
+// door origin x/y, and door width/height.  currentScenePos is deliberately not
+// an input: PositionCompass computes it on the clone and a real map that has
+// not been opened holds (0,0,0), so comparing or copying it would turn a
+// steady state into a 60 Hz mirror/position loop.
+// Return a bitmask: bit 0 = copy the settled live map's input state to the
+// clone and position it once; bit 1 = no live geometry exists, so only then may
+// the clone run its own LevelReady fallback.  Unsettled frames, invalid
+// sources, and an identical clone never request either operation.
+#define HK_MAP_ROOM_VALUE_COUNT 11
+#define HK_MAP_SYNC_LIVE     1
+#define HK_MAP_SYNC_FALLBACK 2
+int hk_map_room_values_usable(const double values[HK_MAP_ROOM_VALUE_COUNT]);
+int hk_map_room_sync_action(const double clone[HK_MAP_ROOM_VALUE_COUNT],
+                            const double live[HK_MAP_ROOM_VALUE_COUNT],
+                            int refs_changed, int scene_changed, int door_changed,
+                            int bad_clone_scene,
+                            int settled, int live_usable, int clone_usable);
+
 #endif

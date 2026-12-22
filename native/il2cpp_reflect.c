@@ -473,7 +473,38 @@ int hk_reflect_resolve(void) {
   // the same way as Selection above.  These fields are additive and an older
   // or differently laid out game binary simply leaves that repair inactive.
   hkf.map_clone = hk_field(hkd, "mapClone");
+  hkf.map_gm = hk_field(hkd, "mapGm");
+  hkf.real_map_gm = hk_field(hkd, "realMapGm");
   hkf.map_fit_is_area = hk_field(hkd, "mapFitIsArea");
+  void *gmap_cls = find_class("", "GameMap");
+  if (gmap_cls) {
+    hkf.gmap_gm = hk_field(gmap_cls, "gm");
+    hkf.gmap_pd = hk_field(gmap_cls, "pd");
+    hkf.gmap_hero = hk_field(gmap_cls, "hero");
+    hkf.gmap_scene_w = hk_field(gmap_cls, "sceneWidth");
+    hkf.gmap_scene_h = hk_field(gmap_cls, "sceneHeight");
+    hkf.gmap_cur_scene = hk_field(gmap_cls, "currentScene");
+    hkf.gmap_origin_x = hk_field(gmap_cls, "originOffsetX");
+    hkf.gmap_origin_y = hk_field(gmap_cls, "originOffsetY");
+    hkf.gmap_in_room = hk_field(gmap_cls, "inRoom");
+    hkf.gmap_displaying_compass = hk_field(gmap_cls, "displayingCompass");
+    hkf.gmap_compass_icon = hk_field(gmap_cls, "compassIcon");
+    hkf.gmap_current_scene_pos = hk_field(gmap_cls, "currentScenePos");
+    hkf.gmap_door_x = hk_field(gmap_cls, "doorX");
+    hkf.gmap_door_y = hk_field(gmap_cls, "doorY");
+    hkf.gmap_door_scene = hk_field(gmap_cls, "doorScene");
+    hkf.gmap_door_map_zone = hk_field(gmap_cls, "doorMapZone");
+    hkf.gmap_door_origin_x = hk_field(gmap_cls, "doorOriginOffsetX");
+    hkf.gmap_door_origin_y = hk_field(gmap_cls, "doorOriginOffsetY");
+    hkf.gmap_door_scene_w = hk_field(gmap_cls, "doorSceneWidth");
+    hkf.gmap_door_scene_h = hk_field(gmap_cls, "doorSceneHeight");
+  }
+  void *gm_cls = find_class("", "GameManager");
+  if (gm_cls) {
+    hkf.gm_game_state = hk_field(gm_cls, "gameState");
+    hkf.gm_scene_name = hk_field(gm_cls, "sceneName");
+    hkf.gm_game_map = hk_field(gm_cls, "gameMap");
+  }
   hkf.map_user_zoom = hk_field(hkd, "mapUserZoom");
   hkf.map_user_pan = hk_field(hkd, "mapUserPan");
   hkf.drag_last_n = hk_field(hkd, "dragLastN");

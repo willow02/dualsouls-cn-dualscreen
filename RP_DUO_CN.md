@@ -1,84 +1,83 @@
-# HK: Dual Souls — 汉化双屏增强版
+# HK: Dual Souls — 汉化双屏增强版 v1.2.4
 
-**正式版本：v1.2.3**
-**副标题：完整汉化 · 双屏下屏显示与画面自由调节**
+> 完整汉化 · 双屏下屏显示与画面自由调节 · 触控与 UI 排版深度优化
 
-基于上游 [`igawa6/dualsouls`](https://github.com/igawa6/dualsouls) v1.0.3 的 ARM64 APK 重打包，是非官方补丁，不是 Unity 编辑器重新导出的安装包。包名保持 `igawa6.dualsouls`，与此前交付使用同一自签名证书，可直接覆盖安装。
+基于 [`igawa6/dualsouls`](https://github.com/igawa6/dualsouls) v1.0.3 的非官方中文汉化与双屏体验增强补丁（ARM64）。保留原版双屏玩法、按键/触控逻辑及存档兼容性。
 
-> **v1.2.3** 针对两份存档的实际进度修复两个持续性问题：在 Mod 快捷存档恢复后，玩家更换护符时，主屏左上「已装备」行可能继续显示恢复前的图标；副屏地图则会把新区域与已经打开的其他区域拼成一张图，缩得很小且位置偏移。本版分别在 **主屏护符行的原件、状态来源与显示一致性**、以及 **副屏地图当前区域的连通可见范围** 上做了通用修复，不含场景名、护符 ID 或进度硬编码。
+> **性质**：非官方爱好者补丁，与 Team Cherry、上游作者无从属或认可关系；需合法拥有《空洞骑士》游戏本体。本版已正式发布为 [GitHub Release v1.2.4](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.2.4)；上一版本为 v1.2.3。
 
-## v1.2.3 修复
+## 最终定向修订：只同步输入，不再用输出触发循环
 
-### 1. 获得新护符后，主屏「已装备」图标与凹槽实时同步
+首轮 v1.2.4（本地 `05ec11f`）修正了克隆件的 `LevelReady` 清除问题，但随后审查发现两条边界：`GameMap.pd` 可能在 Mod 读档后仍指向旧 `PlayerData`；把已算出的 `currentScenePos` 当作输入逐帧比较、再写回 `(0,0,0)`，会在副本自己完成定位后持续触发同步。最终包已做以下定向收敛：
 
-**现象**：使用 Mod 存档槽 3 的随处更换护符状态，在主屏原生护符界面装上一枚此前没有装备的护符，效果和凹槽已经变化，但左上「已装备」行仍可能只有旧图标；卸下或重新装备时也可能残留旧图标。
+- `clone.gm / pd / hero` 每次都从实时 `GameManager.instance / PlayerData.instance / HeroController.instance.gameObject` 获取，**不再从 `realMapGm` 复制**，也不依赖它缓存的对象。
+- 状态比对只覆盖 **11 个输入几何/房间值**（原点偏移、宽高、`inRoom`、门坐标、门原点、门宽高）及门场景/区域引用、场景变化、实时引用变化、`bad_clone_scene`。`currentScenePos` 不再比较或覆盖；只有克隆的 `currentScene` 为空或不属于 `mapClone` 的组件树时才要求重新定位。
+- `hk_map_room_sync_action` 处理 `refs_changed` / `scene_changed` 时不再推迟到下一帧；`PositionCompass(false)` 与状态同步在同一帧一次完成。稳态的房间输入没有变化，动作值为 0，**不会按 60 Hz 遍历地图树**；瞬态缺 `Transform` 时保留下一帧重试，不会吞掉唯一的跳变。
+- 修复调用了错误的 `GameMap` 地址：`HKDualScreen.mapClone` 是 `GameObject` 根，只用于边界/渲染器扫描；地图房间镜像与定位使用 `HKDualScreen.mapGm` 这个 `GameMap` 组件。此前将根当作组件读写正是 `refs=1` 不收敛及特定堆布局下 `PositionCompass` 访问野指针引发 `SIGSEGV` 闪退的直接原因。
+- 稳定性加固：将 `GameMap.LevelReady` 挂钩修正为保留 IL2CPP ARM64 二参 `(self, MethodInfo*)` ABI；通过运行时反射解析 `UnityEngine.Object.m_CachedPtr`，在跨场景与切档期间对 Unity 对象做存活保护并复用 `transform_is_within`；`PositionCompass` 若抛出托管异常或暂未定位则自动下一帧重试。
+- 反射、`LevelReady` 克隆保护、动态手动 tilemap 偏移和原生地图布局逻辑均保持通用，不含场景名或护符 ID 硬编码；正式源码及库无 `diag2` / `map_log_state` 临时诊断。
 
-**真机定位**：
+主机回归：逻辑 **179 passed, 0 failed**，存档恢复 **20 passed, 0 failed**。
 
-- `BuildCharmList` 可能在 `PlayerData.equippedCharms` 写入新值之前被游戏调用，因此这一次原生重建读到的是旧列表；但旧同步器在方法返回时又把**当前新签名**误记成「原件已经刷新」。之后单看签名会以为无需恢复。
-- 通过 Mod 读取另一份快照后，主屏 `BuildEquippedCharms` 原件是长期存活的，内部缓存了旧存档的单例 `pd`。只在主屏原件上补调 `BuildCharmList`，它仍可能从旧单例取到 `[1,2,13]`，而实时 `PlayerData` 已是新列表；所以调用执行了、返回也正常，界面仍是旧图。
-- 原生护符界面打开时不是底部触摸处理的运行路径，只在触摸事件里观察会错过停留期间发生的装/卸。另一个容易误判的地方是 `instanceList` 已经更新，但旧图标对象仍然启用；单查清单名称不能证明画面真的换成了新图标。
-- 兜底重建发生在菜单仍打开、已越出游戏正常克隆件清理时机之后；如果不先停用旧图标，新旧两套会同时留在界面上。
+### 本最终包的文件校验
 
-**通用修复**（`native/equipped_charms.c`，以及 `hkrpduo.c` 在 `HKDualScreen.Tick` 返回时的观察）：
+- APK：`HK-Dual-Souls-CN-DualScreen-v1.2.4.apk`，37,248,228 字节，SHA-256 `9a339e2bcc99e31095a225c179c05f8413ccb99df28fad4b9d12aedb6f49a989`。
+- 包内 `libhkrpduo.so`：3,049,056 字节，SHA-256 `a6dbd1b9b4eaec265a1cef7ec6416a6b1d6e5d5cbe4a9b8ebbd5713de7659403`；其它库、DEX 与首轮一致，签名证书不变。
+- `zipalign -c -p 4` 退出 0；`apksigner` v2/v3 通过；真机 `93c78bba` 覆盖安装并完成格 1/格 2/格 3 连续无崩溃及稳态 0 刷屏实测（详情见 `验证记录_v1.2.4.md` 第 7 节）。本版已正式发布：[GitHub Release v1.2.4](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.2.4)。
 
-- 每帧直接读取实时 `PlayerData.get_instance()` 的完整 `equippedCharms`（数量与顺序都进入 64 位签名），同时检查主屏原件的 `instanceList` **及真正启用的图标 `GameObject` 名称**。两者任一不一致就视为未同步，不再只凭原生应用记账。
-- 原件归属仍由运行时的 `HKDualScreen.compRoot` / `Transform` 父链判定；只可调用主屏原件，不碰副屏克隆件。组件/字段由反射元数据解析，不按护符 ID 或名字分支。
-- 发现显示落后且稳定经过观察周期后，先把原件缓存 `pd` 重绑到当前存活的 `PlayerData` 单例，再对原始 `BuildCharmList` 进行有界的一次重建；每个实时签名最多一次，退出再读档/宿主重建时全套状态清零。
-- 重建前遍历原件的图标容器，先 `SetActive(false)` 再 `Destroy`，移除延迟重建时仍存活的旧图标；新图标、凹槽、右侧「装备/卸下」提示都来自游戏原生重建后的状态。正常路径的原生刷新仍照常执行，只有发现显示不一致才走兜底。
+以下为首轮 v1.2.4 的根因取证与实现说明；其中提及“14 项比较/从 realMapGm 复制引用”的历史实现已在上面最终修订中替换。
 
-**槽 3 真机结果**（新装护符样本为「易碎贪婪」；旧装备含任性指南针、骄傲印记）：
+## v1.2.4：副屏指南针按原生房间状态定位
 
-- 初始恢复快照后，按 Enter 的首次更换自动重绑到槽 3 的实时 `PlayerData` 并重建主屏行；之后卸下指南针、重新装回、再次卸下均立即同步。
-- 卸下骄傲印记释放 3 个凹槽后，选此前**从未装备的易碎贪婪**按 Enter：主屏左上新增其金色纹理图标，已装备由仅「虫群」变为「虫群 + 易碎贪婪」，凹槽亮起 2 个，右侧变「卸下」。再按 Enter 卸下，该新图标立即消失、凹槽同步回退、右侧回到「装备」。全程只修改主屏原件；底部 HUD 也显示同一实时装备状态。
-- 对只保留「虫群」的状态，凹槽全暗与底部 HUD/实际数据一致；重开菜单后仍一致。该槽启用的 Mod 会改变费用，不能把凹槽点亮数简单等于装备枚数；判定以实际显示和实时数据为准。
+### 真机现象与根因
 
-### 2. 安息之地副屏地图完整、居中且可平移
+在 Mod 菜单存档格 1（`Cliffs_02`，呼啸悬崖），主屏角色站在右侧最高处的双头灯柱旁，旧版副屏地图的指南针却显示在下方约三分之一、靠「德特茅斯」的位置。此前 `diag2` 在同机同场景取得：
 
-**现象**：Mod 存档槽 3 的安息之地地图在副屏上被缩成极小、右侧只露一条、左下另漂一块其他区域；`RESET` 也不能恢复。
+| 对象 | `originOffset` | `sceneSize` | 结果 |
+| --- | --- | --- | --- |
+| 实时原生 `GameManager.instance.gameMap` | `(0.00, 82.00)` | `(240.00, 160.00)` | `(heroY 28.41 + 82) / 160 = 0.690`，落在右上台地 |
+| 辅屏克隆 `mapGm`（被重置） | `(0.00, 0.00)` | `(240.00, 85.00)` | `(28.41 + 0) / 85 = 0.334`，掉到下方三分之一 |
 
-**根因**：上一版在 `MapFrameTick` 后把所有启用 Renderer 的并集直接当可见范围。该快照在安息之地时，启用集合里同时有 18 个候选，其中只有 7 个是当前区域的连通地图绘制件，其余属于过去区域/独立页面。旧的 `all-enabled union` 长宽约达 `ortho=18.2242`；区域自身的面积适配为 `center=(20014.6953,20006.1445), ortho=7.0728`。把多个互不相连的页面一起适配，自然把安息之地缩得很小并偏到一侧。只按 GameObject 名称或区域名白名单筛选不能通用，因为不同区域页面有各自坐标与布局。
+`GameMap.GetTilemapDimensions()` 位于 `LevelReady()` 内部，每次都会清零 `originOffsetX/Y` 并读取原始 tilemap 宽高。场景对呼啸悬崖等特殊房间调用 `SetManualTilemap(0, 82, 240, 160)`、`SetCustomCompassPos(...)`、`SetDoorValues(...)`、`SetInRoom(...)`，修改的是**原生** `GameMap`。上游 `HKDualScreen.Bottom.Map.cs` 在 `MirrorRoomState(m)` 后立刻调用 `m.LevelReady()`；旧补丁的 `map_sync_compass()` 又错误地重复了这一调用，把刚镜像的偏移/尺寸抹回默认值，于是克隆指南针按错误的 85 像素高度定位。问题与场景名无关，凡是依赖手动 tilemap、室内偏移或特设指南针坐标的房间都可能受影响。
 
-**通用修复**（`native/map_fit.c`）：
+### 通用修复
 
-- 枚举当帧实际启用的 Renderer，剔除 pin、导航标记、光效/遮罩等明确非地图纸对象，取得各自世界矩形。
-- 在屏幕无关的世界空间中建立**边界重叠连通簇**（有正面积相交/接触的矩形属于同簇），而不是把所有页面混为一块，也不依赖名称或渲染顺序。
-- 选与游戏自身区域拟合矩形重叠面积最大的簇；以簇内地图纸的真实边界求中心与统一等比正交尺寸，并适当纳入邻近的标签/叠层，留出安全边距。
-- 仅当旧全启用并集**明显大于自身区域拟合**（`>1.5×`）时才替换，避免对本来就正确的单一区域布局产生回归；没有区域名、地标名、护符 ID、分辨率或进度像素常量。
+1. **运行时反射取得实时单例**：`il2cpp_reflect` 动态解析 `GameManager.gameMap` 及 `GameMap.originOffsetX/Y`、`sceneWidth`、`sceneHeight`、`inRoom`、门坐标/场景/区域/原点/尺寸、`currentScenePos`、`currentScene`、`compassIcon`、`displayingCompass` 等字段；不依赖克隆缓存，不写死字段偏移或场景名。
+2. **保护克隆的 `GameMap.LevelReady()`**：在 `0x1C6481C` 的原生 `LevelReady` 上仅拦截 `this != realMapGm` 且原生尺寸已有效的调用。克隆件不再清零，改为从实时原生图完整同步；**原生 `realMapGm` 永远直接执行原函数**。方法/类由首次地图回调惰性解析，在已加载的 Gum 托管线程内安装。
+3. **每个地图帧镜像并定位**：读取实时 `GameManager.gameMap`、`PlayerData` 与角色引用；只要原点偏移、尺寸、室内状态、门或场景变化，或引用/场景对象更换、副本尺寸/场景可疑，就把原生状态完整写入副本。场景名仅在原生值非空时复制；门引用整套替换（包括原生命名为空时清掉旧门）。仅当原生值有效且场景已落定时调用 `PositionCompass(false)`；受保护的 `LevelReady` 同步路径则要求立即完成副本初始化。原生也无有效尺寸时才允许对副本回退原 `LevelReady`；不会用原生件当克隆件。
+4. **同房间动态修改与切页**：每帧持续检查 `SetCustomCompassPos` / `SetManualTilemap` 后的字段变化并重新定位；从物品栏等切回地图页时，引用与状态复核后指南针保持同一位置。
+5. **正式版清理**：移除 `map compass diag2`、`map_log_state` 等试验输出与状态，保留有限、带标记的正常运行日志。
 
-**真机结果**：
+纯规则位于 `native/portable/hk_logic.c/.h`（房间值有效性、是否需同步、回退决策），平台侧只负责反射、读写和托管调用。新增测试覆盖普通房、手动偏移房、室内房、空/零尺寸、未落定、回退与字段有效性等边界。
 
-- 槽 3 安息之地最终日志：`current-area cluster members=7/18 center=(20013.9141,20005.5586) ortho=5.2611 replaces area=(20014.6953,20006.1445,7.0728) and all-enabled union=18.2242`。截图显示地图纸从右缘完整延伸至左缘，主体居中，玩家/鹿角虫站/梦之剑/入口等图标随原图正常显示；不再出现左下另一块地图或右侧截断。
-- 在安息之地 1× 单指右拖 640→800：地图随手指移动、松手后保持，顶部出现 `RESET`；轻点 `RESET` 后画面与拖动前像素包围盒恢复一致（32..1265 / 263..753），顶部按钮消失。底栏页签仍可命中，未把拖动带到其他页面。
-- 槽 1 泪水之城回归：整幅 City 图与周边标签仍完整居中；旧有效路径继续工作（如 `ortho=9.1621` 比 area `10.4022` 更紧，或 area `10.4022` 比 renderer union `12.8193` 更紧时保留 area）。
-- 修改未触碰原游戏地图数据、`map_pan` 的 1× 手势状态机或 `RESET` 几何；仅修正了传给后续相机/边界计算的可见范围。
+### v1.2.4 代码审查与优化清单
 
-## 从 v1.0.6-hotfix2 稳定基础以来的核心增强
+- 删除 `map_fit.c` 的 `diag2` 取证代码及 `map_log_state` 临时全局；正式源码无 `diag2`/`map_log_state` 引用。
+- `LevelReady` 保护在首次地图路径解析并安装，修正保护分支与实时分支的 `PositionCompass(false)` 调用方式；最终 93c78bba 回归两路径均 `err=0`。
+- 克隆同步集中到单一路径，简化跨帧临时 pointer 特判；不再把地图副本当作原生件调用会破坏状态的 API。
+- `map_collect_rects` 缓存 `GetComponentsInChildren` 的 `MethodInfo` 和已验证的 `Renderer` 类型，降低每帧托管查找；仍对空返回值、非 Renderer 项及托管异常安全退出。
+- 反射层新增地图字段走动态偏移/类型校验，缺项时安全禁用新逻辑；原有字段仍按需解析。镜像门相关字段时清空旧引用，避免把上一房间的门或场景串到新房间。
+- 逐项检查 `map_fit.c`、`map_pan.c`、`equipped_charms.c`、`charm_item_fix.c`、`dialogue_fix.c`、`hud_tutorial_fix.c`、`menu_touch.c`、`il2cpp_reflect.c`、`hkrpduo.c`、`portable/hk_logic.c` 的分配/归还在同路径配对、静态缓存生命周期、异常返回及版本注释。未发现新引入的跨读档业务缓存泄漏；保留的 host 类型/方法缓存为进程级只读引用，临时 UTF-8 转换仍由责任路径释放。
+- `hkrpduo` 版本与日志统一为 `v1.2.4`；新增纯逻辑测试并入 `tests/test_hk_logic.mjs`。
 
-- **启动器主页双仓库链接**：主页底部保留「原仓库 (igawa6/dualsouls)」与「本版仓库 (willow02/dualsouls-cn-dualscreen)」，与 Launcher 原生按钮风格统一；由 Android 原生链接打开，进入游戏隐藏。v1.2.3 最终包实机点右侧链接，Chrome 地址栏正确显示 `github.com/willow02/dualsouls-cn-dualscreen`。
-- **物品栏控制提示与无提示物品排版**：v1.0.8 用 TMP/SpriteRenderer 的真实边界逐帧垂直居中 `PRESS` / `HOLD` / `TAP` 和按键徽标；v1.0.9 扩展至无提示物品（如城市纹章），把说明排在实测标题下方，修复压住标题/图标。
-- **主屏原生菜单保护与显示同步**：v1.1.0 起 `zh_l10n`/`charm_item_fix` 只在 TMP 实际归属副屏克隆树时重排，不再把主屏原生护符正文拉去紧凑排版；v1.2.1 起持续观察主屏原件已装备行，v1.2.3 进一步补齐 Mod 恢复后的实时数据重绑、真图标验证、旧图标清理和逐帧兜底。
-- **副屏地图适配**：v1.1.1 以启用绘制件边界缩小 City 视图并居中；v1.2.0 增 1× 单指四向平移、按实时内容/视野/缩放计算的双轴边界夹取、防拖飞与 1×/放大态 `RESET` 无残留；v1.2.3 改多页面连通簇识别，修复安息之地等非单一连片区域的所有启用并集误拟合。
-- **副屏中文 HUD、对白、护符详情与触摸**：保留 v1.0.6 以来的中文 TMP 回退、正文字号测量、NPC 对白内存生命周期修复、底部页签三列大命中区、齿轮/FPS 稳定锚点、地图滑入相机起点修复，以及护符标题/正文/费用圆点按真实边界动态对齐。
-- **底层与生命周期加固**：TMP 返回路径不再读取被覆盖的 ARM64 寄存器；区域标题改反射字段/Transform；动态托管字符串有界；地图手势按 `HKDualScreen` 宿主重建清理；Mod 热恢复不会把旧玩家数据指针带入当前主屏护符行。详情见同包历版验证记录与 v1.2.3 验证记录。
+## 最终产物（v1.2.4）
 
-## 最终产物（v1.2.3）
+- 首轮（已被上面的定向修订最终包替换）：APK 37,248,228 字节，SHA-256 `d6b226bd05360418c31507080d7139b25021a9c74b38b04c53ab7f79ffd3508e`；`libhkrpduo.so` 3,047,840 字节，SHA-256 `e6730830c41ab429dc60a5735f5bd101c212a1005a7bef622ad0c2782443a302`。
+- 包内 `classes.dex`（197,960 字节）、`libhkgpu.so`（17,152 字节）与 `libil2cpp.so` 均沿用 v1.2.3；未改游戏原始库或 DEX。APK 与上一版同签名（证书 SHA-256 `268c18cff9451df38e84ff3b708a62df0c607b0fbb8e6c8006d081c6f781dacd`），可直接 `adb install -r` 覆盖。
+- 校验：ZIP 41 项，`testzip=None`；`zipalign -c -p 4` 退出码 0；apksigner v2/v3 均 true；设备回拉 `base.apk` 的 SHA-256 与交付 APK 一致。
+- 首轮测试：`tests/run_logic_tests.ps1` **175 passed, 0 failed**；存档恢复 **20 passed, 0 failed**。最终修订后的测试数与构建校验见上方；真机记录见 `验证记录_v1.2.4.md`。
 
-| 文件 | 大小 | SHA-256 |
-|---|---:|---|
-| `HK-Dual-Souls-CN-DualScreen-v1.2.3.apk` | 37,244,132 字节 | `082986d17c53c621d4ac29f0d19052afefd191d7245467405a8cfd5beeb7d4be` |
-| APK 内 `libhkrpduo.so` | 3,038,944 字节 | `e190da9869f5012cf9302a74134628eba56775241653b08f4c8bfcdf0b55c7ce` |
-| APK 内 `classes.dex`（未改） | 197,960 字节 | `34c99c74dc9fc296ba63a25ea3654f853bf44689f6a9a2b248ea9dc7ce251b00` |
-| APK 内 `libhkgpu.so`（未改） | 17,152 字节 | `feeabb0b88608100a85de7fec25211b605ef87e119c3eaf83ec216f001316257` |
-| APK 内 `libil2cpp.so`（原游戏，未改） | 67,834,176 字节 | `c3973e63648428edd4b2738dd8c56ba7ed3e01743d24c405454439e828ca65ae` |
+## 从 v1.0.6-hotfix2 以来保留的核心增强
 
-- ZIP 41 项，Python `testzip()` 无坏项；`zipalign -c -p 4` 退出 0；`apksigner verify` v2=true、v3=true；签名证书 SHA-256 `268c18cff9451df38e84ff3b708a62df0c607b0fbb8e6c8006d081c6f781dacd`，与此前同签名可覆盖安装。
-- 真机设备 `93c78bba` 安装后的 `base.apk` 回拉 SHA-256 与交付 APK 完全一致；运行时日志确认 `libhkrpduo loaded (v1.2.3)` / `agent hooks committed (v1.2.3: equipped-row refresh and map cluster fit)`。
-- 主机逻辑测试 **143 passed, 0 failed**；存档恢复测试 **20 passed, 0 failed**。
-- v1.2.3 已正式发布到 [GitHub Release v1.2.3](https://github.com/willow02/dualsouls-cn-dualscreen/releases/tag/v1.2.3)，源码见 [main 分支](https://github.com/willow02/dualsouls-cn-dualscreen/tree/main)，同一 Release 提供 APK、补丁源码包、发布说明、验证记录、真机预览与 `SHA256SUMS.txt`。v1.2.2 及更早版本继续保留；本机历史交付归档于 `deliverables/archive_v1.2.2/` 等目录。
+- **中文与字体**：启动器静态/动态文案与下屏 90 条 Mod 文本、分组、状态、详情和存档格操作全部中文化；CJK 字体回退与 TMP 字形兼容修复。
+- **下屏画面设置**：启动器「下屏显示设置」居中并仿原按钮样式；画面比例自动/4:3/3:2/16:10/16:9、等比适应/铺满/拉伸、缩放与 x/y 偏移，触摸逆映射同步。启动器另有原仓库与本版仓库的可点击链接。
+- **主屏护符同步**：v1.2.1 曾修复图标行刷新；v1.2.3 针对读 Mod 快照后原件缓存旧 `PlayerData`、原生 `BuildCharmList` 早于新值写入的问题，核对原件真实装备节点及视觉图标，必要时重绑实时 `PlayerData` 并退休旧图标克隆后受控重建。长椅与随处更换模式、装备/卸下及新获得护符均可更新主屏左上已装备行与凹槽，不按护符 ID/名称/进度写死。
+- **副屏地图**：按当前区域重叠连通簇拟合（v1.2.3），修复安息之地离群页把相机拉远/错位；1× 支持单指拖动、动态世界/视口夹取并保留至少一半可见范围，RESET 平滑回正，切页回到初始适配（v1.2.0）。
+- **文本布局与触控**：物品栏 `PRESS/HOLD/TAP` 依据 TMP 与按键图标真实边界居中；无提示物品的副屏护符名称/说明/费用圆点防重叠；原生主屏菜单不被副屏修图误改。对白排版、教程 HUD 黑屏修复、中文页签整列命中区、底屏齿轮稳定锚点与切页滑动相机修复均保留。
+- **已知边界**：主要在 Retroid Pocket Duo Lite Plus / Android 16 / ARM64 与 1280×960 副屏验收；其他机型与所有画面比例组合未穷举。历史记录中的个别交互场景（非本轮地图/护符）不能视为穷尽全部存档进度。
 
-## 安装与已知边界
+## 安装与边界
 
-- 同签名可覆盖安装，保留 `igawa6.dualsouls` 数据目录；升级前仍建议备份存档。本包为项目自签名，不是上游官方签名，也不代表 igawa6 或 Team Cherry 的认可。上游源代码适用 MIT，完整 APK 含原游戏编译库，版权仍归原权利人，请仅用于合法拥有游戏本体的个人设备。
-- v1.2.3 的两个问题均在 Retroid Pocket Duo Lite Plus / Android 16 / ARM64（主屏 1920×1080，副逻辑屏 1280×960）的 **Mod 存档槽 3** 再现、修复并回归；未做 NPC 对话验证，不宣称重测所有地图/所有护符组合/所有分辨率或其它机型。最终包底屏物品栏、护符页、地图页与 Mod 菜单渲染/切页冒烟正常，启动器仓库链接打开正确地址。
-- 主屏装/卸测试使用槽 3 当前费用/随处更换设置；测试结束未把临时装/卸组合写回持久存档，设备已恢复 `stay_on_while_plugged_in=0`。地图与护符行为均按实时对象和实测边界计算，换存档、不同护符数量与进度不需要新特例。
+- 仅本补丁旧版同签名 APK 可直接覆盖升级，数据与存档保留；从上游原版或不同签名版本切换需先备份存档并处理卸载。
+- 仍需合法拥有游戏本体并自行导入数据；本仓库不含游戏 OBB/二进制/存档。
+- 本次 v1.2.4 真机验证范围为存档格 1「呼啸悬崖」的指南针修复、切页保持、1× 拖动和 RESET，存档格 2「真菌荒地」与存档格 3「安息之地」的居中回归；本轮未继续深入新的 NPC 对话测试，也不宣称重跑所有历史功能组合。

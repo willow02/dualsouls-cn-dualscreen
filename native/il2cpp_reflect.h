@@ -72,7 +72,14 @@ typedef struct {
   int equipped_charms, layout_ctrl_gap, layout_ctrl_band;
   // Map framing and charm typography are optional: a metadata miss disables
   // only that repair and never the localization/equipment features.
-  int map_clone, map_fit_is_area, fit, fit_center, fit_ortho, fit_valid;
+  int map_clone, map_gm, map_fit_is_area, fit, fit_center, fit_ortho, fit_valid;
+  int real_map_gm;
+  int gmap_gm, gmap_pd, gmap_hero, gmap_scene_w, gmap_scene_h, gmap_cur_scene;
+  int gmap_origin_x, gmap_origin_y, gmap_in_room, gmap_compass_icon;
+  int gmap_displaying_compass, gmap_current_scene_pos;
+  int gmap_door_x, gmap_door_y, gmap_door_scene, gmap_door_map_zone;
+  int gmap_door_origin_x, gmap_door_origin_y, gmap_door_scene_w, gmap_door_scene_h;
+  int gm_game_state, gm_scene_name, gm_game_map;
   // Live map pan metadata.  Vector2 members are inline (two contiguous
   // floats); the bookmark below records the offset of the first component.
   // Missing metadata disables only the 1x drag bridge and wider clamp.

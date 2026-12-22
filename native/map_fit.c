@@ -1,11 +1,13 @@
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <dlfcn.h>
 #include "frida-gum.h"
 #include "il2cpp_reflect.h"
 #include "rp_log.h"
 #include "map_fit.h"
+#include "portable/hk_logic.h"
 
 #define TAG "DualSoulsRP"
 #define MAP_FIT_MAX_RECTS 1024
@@ -67,23 +69,32 @@ static int map_name_is_marker(const char *name) {
 // area-fit rectangle instead of assigning all game regions one common camera.
 static int map_collect_rects(void *game_object, MapRect *rects, int capacity) {
   if (!game_object || !rects || capacity <= 0) return 0;
-  void *klass = find_class("UnityEngine", "GameObject");
-  void *get = klass ? A.class_get_method(klass, "GetComponentsInChildren", 2) : NULL;
-  void *renderer_class = find_class("UnityEngine", "Renderer");
-  void *lib = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
-  typedef void *(*class_get_type_fn)(void *);
-  typedef void *(*type_get_object_fn)(const void *);
-  class_get_type_fn cgt = lib ? (class_get_type_fn)dlsym(lib, "il2cpp_class_get_type") : NULL;
-  type_get_object_fn tgo = lib ? (type_get_object_fn)dlsym(lib, "il2cpp_type_get_object") : NULL;
-  // GetComponentsInChildren(Type, bool) needs the boxed System.Type object,
-  // not the raw Il2CppClass pointer.
-  void *renderer_type = (cgt && tgo && renderer_class) ? tgo(cgt(renderer_class)) : NULL;
-  if (!get || !renderer_type) return 0;
+  static void *get_fn, *renderer_type;
+  static int init_done;
+  if (!init_done) {
+    init_done = 1;
+    void *klass = find_class("UnityEngine", "GameObject");
+    if (klass) get_fn = A.class_get_method(klass, "GetComponentsInChildren", 2);
+    void *renderer_class = find_class("UnityEngine", "Renderer");
+    void *lib = A.handle ? A.handle : dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
+    typedef void *(*class_get_type_fn)(void *);
+    typedef void *(*type_get_object_fn)(const void *);
+    class_get_type_fn cgt = lib ? (class_get_type_fn)dlsym(lib, "il2cpp_class_get_type") : NULL;
+    type_get_object_fn tgo = lib ? (type_get_object_fn)dlsym(lib, "il2cpp_type_get_object") : NULL;
+    // GetComponentsInChildren(Type, bool) needs the boxed System.Type object,
+    // not the raw Il2CppClass pointer.  Pin once so GC cannot collect it.
+    if (cgt && tgo && renderer_class) {
+      renderer_type = tgo(cgt(renderer_class));
+      if (renderer_type && A.gchandle_new) A.gchandle_new(renderer_type, 1);
+    }
+    if (!A.handle && lib) dlclose(lib);
+  }
+  if (!get_fn || !renderer_type) return 0;
 
   unsigned char include_inactive = 0;
   void *args[2] = {renderer_type, &include_inactive};
   void *exc = NULL;
-  void *array = A.runtime_invoke(get, game_object, args, &exc);
+  void *array = A.runtime_invoke(get_fn, game_object, args, &exc);
   if (exc || !array) return 0;
   const int base = (int)A.array_header_size();
   size_t n = *(size_t *)((char *)array + base - sizeof(size_t));
@@ -211,6 +222,333 @@ static int map_filtered_cluster(int n, const MapRect *rects, float area_cx,
   return isfinite(*out_ortho) && *out_ortho >= 0.5f;
 }
 
+// Live GameMap state.  GameMap.LevelReady() clears originOffset/scene size and
+// reads the raw tilemap dimensions.  Some rooms set those fields separately
+// through SetManualTilemap / SetCustomCompassPos, so applying it to our mirror
+// destroys the very state that places the compass. Keep the room inputs matched
+// to the real component while leaving its own LevelReady untouched. Managed
+// gm/pd/hero references come from the live singletons instead: the native map
+// can retain an old PlayerData across HKTweaks.LoadState.
+typedef struct MapRoomSnapshot {
+  double values[HK_MAP_ROOM_VALUE_COUNT];
+  void *door_scene, *door_map_zone, *current_scene;
+} MapRoomSnapshot;
+
+typedef struct MapRoomRefs {
+  void *gm, *pd, *hero;
+} MapRoomRefs;
+
+typedef struct MapApi {
+  void *gm_instance, *pd_instance, *hc_instance;
+  void *comp_transform, *comp_go;
+  void *gm_transition, *gm_tilemap;
+  void *position_compass, *get_component;
+  void *gmap_type;
+  int obj_cached_ptr;
+  int ready;
+} MapApi;
+
+static MapApi g_map_api;
+static void (*g_original_level_ready)(void *, void *);
+static int g_map_ready_replaced;
+
+static int map_object_alive(void *obj) {
+  if (!obj) return 0;
+  if (g_map_api.obj_cached_ptr <= 0) return 1;
+  return *(void * const *)((const char *)obj + g_map_api.obj_cached_ptr) != NULL;
+}
+
+static int map_api_ready(void) {
+  if (g_map_api.ready) return 1;
+  void *obj_cls = find_class("UnityEngine", "Object");
+  void *gm_cls = find_class("", "GameManager");
+  void *pd_cls = find_class("", "PlayerData");
+  void *hc_cls = find_class("", "HeroController");
+  void *comp_cls = find_class("UnityEngine", "Component");
+  void *go_cls = find_class("UnityEngine", "GameObject");
+  void *gmap_cls = find_class("", "GameMap");
+  if (!obj_cls || !gm_cls || !pd_cls || !hc_cls || !comp_cls || !go_cls || !gmap_cls) return 0;
+  g_map_api.obj_cached_ptr = hk_field(obj_cls, "m_CachedPtr");
+  g_map_api.gm_instance = A.class_get_method(gm_cls, "get_instance", 0);
+  g_map_api.pd_instance = A.class_get_method(pd_cls, "get_instance", 0);
+  g_map_api.hc_instance = A.class_get_method(hc_cls, "get_instance", 0);
+  g_map_api.comp_transform = A.class_get_method(comp_cls, "get_transform", 0);
+  g_map_api.comp_go = A.class_get_method(comp_cls, "get_gameObject", 0);
+  g_map_api.gm_transition = A.class_get_method(gm_cls, "get_IsInSceneTransition", 0);
+  g_map_api.gm_tilemap = A.class_get_method(gm_cls, "get_tilemap", 0);
+  g_map_api.position_compass = A.class_get_method(gmap_cls, "PositionCompass", 1);
+  g_map_api.get_component = A.class_get_method(go_cls, "GetComponent", 1);
+  // GameManager.gameMap is a GameObject.  GetComponent(Type) needs a managed
+  // System.Type rather than an Il2CppClass*; pin the temporary type object for
+  // the lifetime of this process.
+  void *lib = A.handle ? A.handle : dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
+  typedef void *(*class_get_type_fn)(void *);
+  typedef void *(*type_get_object_fn)(const void *);
+  class_get_type_fn class_type = lib ? (class_get_type_fn)dlsym(lib, "il2cpp_class_get_type") : NULL;
+  type_get_object_fn type_object = lib ? (type_get_object_fn)dlsym(lib, "il2cpp_type_get_object") : NULL;
+  if (class_type && type_object && A.gchandle_new) {
+    g_map_api.gmap_type = type_object(class_type(gmap_cls));
+    if (g_map_api.gmap_type) A.gchandle_new(g_map_api.gmap_type, 1);
+  }
+  if (!A.handle && lib) dlclose(lib);
+  g_map_api.ready = g_map_api.obj_cached_ptr > 0 &&
+      g_map_api.gm_instance && g_map_api.pd_instance && g_map_api.hc_instance &&
+      g_map_api.comp_transform && g_map_api.comp_go && g_map_api.gm_transition &&
+      g_map_api.gm_tilemap && g_map_api.position_compass && g_map_api.get_component && g_map_api.gmap_type;
+  return g_map_api.ready;
+}
+
+static void *map_live_manager(void) {
+  if (!map_api_ready()) return NULL;
+  void *exc = NULL;
+  void *gm = A.runtime_invoke(g_map_api.gm_instance, NULL, NULL, &exc);
+  return (exc || !map_object_alive(gm)) ? NULL : gm;
+}
+
+static void *map_live_gamemanager(void) {
+  void *gm = map_live_manager();
+  if (!gm || !hkf.gm_game_map) return NULL;
+  void *go = *(void **)((char *)gm + hkf.gm_game_map);
+  if (!map_object_alive(go)) return NULL;
+  void *exc = NULL;
+  void *args[1] = {g_map_api.gmap_type};
+  void *real = A.runtime_invoke(g_map_api.get_component, go, args, &exc);
+  return (exc || !map_object_alive(real)) ? NULL : real;
+}
+
+static void *map_live_playerdata(void) {
+  if (!map_api_ready() || !g_map_api.pd_instance) return NULL;
+  void *exc = NULL;
+  void *pd = A.runtime_invoke(g_map_api.pd_instance, NULL, NULL, &exc);
+  return (exc || !pd) ? NULL : pd;
+}
+
+static void *map_live_hero_object(void) {
+  if (!map_api_ready() || !g_map_api.hc_instance || !g_map_api.comp_go) return NULL;
+  void *exc = NULL;
+  void *hero_controller = A.runtime_invoke(g_map_api.hc_instance, NULL, NULL, &exc);
+  if (exc || !map_object_alive(hero_controller)) return NULL;
+  exc = NULL;
+  void *hero = A.runtime_invoke(g_map_api.comp_go, hero_controller, NULL, &exc);
+  return (exc || !map_object_alive(hero)) ? NULL : hero;
+}
+
+static void *map_live_real_for(void *self) {
+  (void)self;
+  return map_live_gamemanager();
+}
+
+static void map_room_read(void *map, MapRoomSnapshot *dst) {
+  memset(dst, 0, sizeof(*dst));
+  if (!map) return;
+  dst->door_scene = hkf.gmap_door_scene ? *(void **)((char *)map + hkf.gmap_door_scene) : NULL;
+  dst->door_map_zone = hkf.gmap_door_map_zone ? *(void **)((char *)map + hkf.gmap_door_map_zone) : NULL;
+  dst->current_scene = hkf.gmap_cur_scene ? *(void **)((char *)map + hkf.gmap_cur_scene) : NULL;
+  dst->values[0] = hkf.gmap_origin_x ? *(float *)((char *)map + hkf.gmap_origin_x) : 0.0f;
+  dst->values[1] = hkf.gmap_origin_y ? *(float *)((char *)map + hkf.gmap_origin_y) : 0.0f;
+  dst->values[2] = hkf.gmap_scene_w ? *(float *)((char *)map + hkf.gmap_scene_w) : 0.0f;
+  dst->values[3] = hkf.gmap_scene_h ? *(float *)((char *)map + hkf.gmap_scene_h) : 0.0f;
+  dst->values[4] = hkf.gmap_in_room ? (double)*(unsigned char *)((char *)map + hkf.gmap_in_room) : 0.0;
+  dst->values[5] = hkf.gmap_door_x ? *(float *)((char *)map + hkf.gmap_door_x) : 0.0f;
+  dst->values[6] = hkf.gmap_door_y ? *(float *)((char *)map + hkf.gmap_door_y) : 0.0f;
+  dst->values[7] = hkf.gmap_door_origin_x ? *(float *)((char *)map + hkf.gmap_door_origin_x) : 0.0f;
+  dst->values[8] = hkf.gmap_door_origin_y ? *(float *)((char *)map + hkf.gmap_door_origin_y) : 0.0f;
+  dst->values[9] = hkf.gmap_door_scene_w ? *(float *)((char *)map + hkf.gmap_door_scene_w) : 0.0f;
+  dst->values[10] = hkf.gmap_door_scene_h ? *(float *)((char *)map + hkf.gmap_door_scene_h) : 0.0f;
+}
+
+static void map_room_read_refs(void *map, MapRoomRefs *dst) {
+  memset(dst, 0, sizeof(*dst));
+  if (!map) return;
+  dst->gm = hkf.gmap_gm ? *(void **)((char *)map + hkf.gmap_gm) : NULL;
+  dst->pd = hkf.gmap_pd ? *(void **)((char *)map + hkf.gmap_pd) : NULL;
+  dst->hero = hkf.gmap_hero ? *(void **)((char *)map + hkf.gmap_hero) : NULL;
+}
+
+static int map_room_offsets_ready(void) {
+  return hkf.map_gm && hkf.gmap_gm && hkf.gmap_pd && hkf.gmap_hero &&
+      hkf.gmap_origin_x && hkf.gmap_origin_y && hkf.gmap_scene_w && hkf.gmap_scene_h &&
+      hkf.gmap_in_room && hkf.gmap_door_x && hkf.gmap_door_y &&
+      hkf.gmap_door_scene && hkf.gmap_door_map_zone && hkf.gmap_door_origin_x &&
+      hkf.gmap_door_origin_y && hkf.gmap_door_scene_w && hkf.gmap_door_scene_h &&
+      hkf.gmap_cur_scene;
+}
+
+static void map_room_copy(void *clone, const MapRoomSnapshot *live,
+                          const MapRoomRefs *refs, int refs_changed) {
+  if (refs_changed && refs) {
+    if (hkf.gmap_gm) *(void **)((char *)clone + hkf.gmap_gm) = refs->gm;
+    if (hkf.gmap_pd) *(void **)((char *)clone + hkf.gmap_pd) = refs->pd;
+    if (hkf.gmap_hero) *(void **)((char *)clone + hkf.gmap_hero) = refs->hero;
+  }
+  *(float *)((char *)clone + hkf.gmap_origin_x) = (float)live->values[0];
+  *(float *)((char *)clone + hkf.gmap_origin_y) = (float)live->values[1];
+  *(float *)((char *)clone + hkf.gmap_scene_w) = (float)live->values[2];
+  *(float *)((char *)clone + hkf.gmap_scene_h) = (float)live->values[3];
+  *(unsigned char *)((char *)clone + hkf.gmap_in_room) = live->values[4] != 0.0 ? 1 : 0;
+  *(float *)((char *)clone + hkf.gmap_door_x) = (float)live->values[5];
+  *(float *)((char *)clone + hkf.gmap_door_y) = (float)live->values[6];
+  *(float *)((char *)clone + hkf.gmap_door_origin_x) = (float)live->values[7];
+  *(float *)((char *)clone + hkf.gmap_door_origin_y) = (float)live->values[8];
+  *(float *)((char *)clone + hkf.gmap_door_scene_w) = (float)live->values[9];
+  *(float *)((char *)clone + hkf.gmap_door_scene_h) = (float)live->values[10];
+  // Do not copy currentScene/currentScenePos from the real component. The
+  // clone resolves its own child object in PositionCompass; a real-map child
+  // is outside this tree, and currentScenePos is a computed output rather than
+  // an input to mirror.
+  // Door state is replaced wholesale, including a cleared value. Copying only
+  // non-null names would leave a door from the previously viewed room behind.
+  if (hkf.gmap_door_scene) *(void **)((char *)clone + hkf.gmap_door_scene) = live->door_scene;
+  if (hkf.gmap_door_map_zone) *(void **)((char *)clone + hkf.gmap_door_map_zone) = live->door_map_zone;
+}
+
+static void *map_component_gameobject(void *component) {
+  if (!map_object_alive(component) || !map_api_ready() || !g_map_api.comp_go) return NULL;
+  void *exc = NULL;
+  void *go = A.runtime_invoke(g_map_api.comp_go, component, NULL, &exc);
+  return (exc || !map_object_alive(go)) ? NULL : go;
+}
+
+static int map_object_is_within(void *object, void *root_object) {
+  if (!map_object_alive(object) || !map_object_alive(root_object)) return 0;
+  if (object == root_object) return 1;
+  void *node = gameobject_transform(object);
+  void *root = gameobject_transform(root_object);
+  return map_object_alive(node) && map_object_alive(root) && transform_is_within(node, root);
+}
+
+static int map_component_transform_valid(void *component) {
+  if (!map_object_alive(component) || !map_api_ready() || !g_map_api.comp_transform) return 0;
+  void *exc = NULL;
+  void *transform = A.runtime_invoke(g_map_api.comp_transform, component, NULL, &exc);
+  return !exc && map_object_alive(transform);
+}
+
+static int map_live_settled(void *gm) {
+  if (!map_object_alive(gm) || !hkf.gm_game_state || !hkf.gm_scene_name || !map_api_ready()) return 0;
+  if (*(int *)((char *)gm + hkf.gm_game_state) != 4) return 0; // GameState.PLAYING
+  void *exc = NULL;
+  void *box = A.runtime_invoke(g_map_api.gm_transition, gm, NULL, &exc);
+  if (exc || !box || *(unsigned char *)((char *)box + 16)) return 0;
+  exc = NULL;
+  void *tilemap = A.runtime_invoke(g_map_api.gm_tilemap, gm, NULL, &exc);
+  if (exc || !map_object_alive(tilemap)) return 0;
+  return 1;
+}
+
+// Returns 1 when the real component was consulted and handled this call.
+static int map_sync_compass(void *self, void *clone, int from_level_ready, void *level_ready_method) {
+  (void)self;
+  if (!map_object_alive(clone) || !map_room_offsets_ready() || !map_api_ready()) return 0;
+  void *gm = map_live_manager();
+  void *real = map_live_gamemanager();
+  if (!gm || !real || real == clone) return 0;
+
+  MapRoomSnapshot live, copied;
+  MapRoomRefs live_refs, copied_refs;
+  map_room_read(real, &live);
+  map_room_read(clone, &copied);
+  map_room_read_refs(clone, &copied_refs);
+  // gm/pd/hero are live process singletons, never snapshots on realMapGm.
+  // HKTweaks.LoadState can replace PlayerData while the native GameMap keeps
+  // pointing at the previous save; copying that stale pd into the clone makes
+  // the UI and the native map disagree about equip charms, including Wayward
+  // Compass. Read all three from their live instances for every sync.
+  live_refs.gm = gm;
+  live_refs.pd = map_live_playerdata();
+  live_refs.hero = map_live_hero_object();
+  const int live_refs_ok = live_refs.gm && live_refs.pd && live_refs.hero;
+  const int live_ok = hk_map_room_values_usable(live.values);
+  const int clone_ok = hk_map_room_values_usable(copied.values);
+
+  static void *last_real, *last_clone, *last_scene, *last_scene_name;
+  static int last_refs_ok, logs;
+  int refs_changed = !last_refs_ok || last_real != real || last_clone != clone;
+  if (live_refs_ok && (copied_refs.gm != live_refs.gm || copied_refs.pd != live_refs.pd ||
+                       copied_refs.hero != live_refs.hero)) refs_changed = 1;
+  void *gm_scene = *(void **)((char *)gm + hkf.gm_scene_name);
+  int scene_changed = !last_refs_ok || last_scene != live.current_scene || last_scene_name != gm_scene;
+  int door_changed = copied.door_scene != live.door_scene ||
+      copied.door_map_zone != live.door_map_zone;
+  void *clone_game_object = map_component_gameobject(clone);
+  int bad_clone_scene = !map_object_is_within(copied.current_scene, clone_game_object);
+  int settled = map_live_settled(gm);
+  if (from_level_ready) settled = 1; // synchronous setup must leave a usable mirror
+  int action = hk_map_room_sync_action(copied.values, live.values, refs_changed,
+                                       scene_changed, door_changed, bad_clone_scene,
+                                       settled, live_ok, clone_ok);
+  last_real = real; last_clone = clone; last_scene = live.current_scene;
+  last_scene_name = gm_scene; last_refs_ok = 1;
+
+  if (action & HK_MAP_SYNC_LIVE) {
+    map_room_copy(clone, &live, live_refs_ok ? &live_refs : NULL, refs_changed);
+    void *exc = NULL;
+    int positioned = 0;
+    // Every LIVE decision is a real input transition or a broken clone scene.
+    // Position exactly once in that frame; a steady room has no LIVE action.
+    // Unlike the old guard, refs_changed/scene_changed must not postpone this
+    // to the next frame: output currentScenePos is no longer compared.
+    if ((from_level_ready || settled) && gm_scene && map_component_transform_valid(clone)) {
+      unsigned char shade = 0;
+      void *args[1] = {&shade};
+      A.runtime_invoke(g_map_api.position_compass, clone, args, &exc);
+      positioned = (exc == NULL);
+    }
+    // A transiently missing manager name, Transform, or managed exception must
+    // not consume the transition that requested this sync; retry next frame.
+    if (!positioned) last_refs_ok = 0;
+    if (logs < 12) {
+      ++logs;
+      rp_log(TAG, "map compass sync (%s): scene=%p refs=%d changed=%d door=%d badScene=%d positioned=%d origin=(%.2f,%.2f) size=(%.2f,%.2f) inRoom=%d err=%d",
+             from_level_ready ? "LevelReady-protected" : "live", gm_scene, refs_changed, scene_changed,
+             door_changed, bad_clone_scene, positioned,
+             live.values[0], live.values[1], live.values[2], live.values[3], (int)live.values[4],
+             exc != NULL);
+    }
+    return 1;
+  }
+  if ((action & HK_MAP_SYNC_FALLBACK) && from_level_ready) {
+    // Only when the real map has no usable geometry do we allow the clone to
+    // execute the original initialization.
+    if (g_original_level_ready) g_original_level_ready(clone, level_ready_method);
+    return 1;
+  }
+  return action != 0;
+}
+
+static void map_level_ready_replacement(void *self, void *method) {
+  if (!map_object_alive(self)) {
+    if (g_original_level_ready) g_original_level_ready(self, method);
+    return;
+  }
+  void *real = map_live_real_for(self);
+  int live_valid = 0;
+  if (real && real != self && map_room_offsets_ready()) {
+    MapRoomSnapshot live;
+    map_room_read(real, &live);
+    live_valid = hk_map_room_values_usable(live.values);
+  }
+  if (live_valid && real != self && map_api_ready()) {
+    // Always bypass the destructive clone reset when the real map is valid,
+    // even if the mirror already matches and no copy is needed this call.
+    map_sync_compass(NULL, self, 1, method);
+    return;
+  }
+  if (g_original_level_ready) g_original_level_ready(self, method);
+}
+
+int map_fit_install_level_ready_hook(GumInterceptor *interceptor, uintptr_t addr) {
+  if (!interceptor || !addr || !map_api_ready()) return 0;
+  GumReplaceReturn r = gum_interceptor_replace(interceptor, GSIZE_TO_POINTER(addr),
+      (gpointer)map_level_ready_replacement, (gpointer *)&g_original_level_ready, NULL);
+  if (r != GUM_REPLACE_OK || !g_original_level_ready) {
+    rp_log(TAG, "GameMap.LevelReady protection unavailable (GumReplaceReturn=%d)", (int)r);
+    return 0;
+  }
+  g_map_ready_replaced = 1;
+  rp_log(TAG, "hook installed: GameMap.LevelReady (clone-only protection)");
+  return 1;
+}
 // Bounded post-layout correction, not a replacement of the map controller.
 // TryMapBounds is useful in the normal case. Some restored/switched areas keep
 // renderers from several earlier quick-maps enabled, so its all-renderer union
@@ -225,7 +563,13 @@ void map_fit_after_frame_tick(void *self, void *frame_center) {
   if (tab != 0) return;
   int is_area = *(unsigned char *)((char *)self + hkf.map_fit_is_area);
   void *map_clone = *(void **)((char *)self + hkf.map_clone);
-  if (!map_clone) return;
+  if (!map_object_alive(map_clone)) return;
+  // hkf.map_clone is HKDualScreen's GameObject root (used by TryMapBounds and
+  // the renderer scan below). Geometry fields and the LevelReady hook belong
+  // to the GameMap component at hkf.map_gm; passing the root here would treat
+  // GameObject memory as a GameMap and make refs_changed stay true forever.
+  void *map_gm = hkf.map_gm ? *(void **)((char *)self + hkf.map_gm) : NULL;
+  if (map_object_alive(map_gm)) map_sync_compass(self, map_gm, 0, NULL);
 
   static void *try_map_bounds;
   if (!try_map_bounds) {
